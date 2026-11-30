@@ -121,6 +121,11 @@ async fn effective_route(
     if routing.is_direct_override(host) {
         return None;
     }
+    // Закреплённый профиль важнее авто-выбора и всегда идёт через Xray,
+    // даже если канал считается нездоровым: подмены быть не должно.
+    if routing.pin_for(host).is_some() {
+        return Some(Channel::Vless);
+    }
     // Явный режим «всегда через VPN»: прямой 200 может быть региональной
     // заглушкой, поэтому авто-выбор и directFirst здесь не применяются.
     if let Some(route) = routing.vpn_only_channel(host) {
@@ -247,8 +252,11 @@ async fn tunnel(
     if let Err(e) = state.store.note_visit(&host) {
         wlog!("история сайтов: {e:#}");
     }
+    let pinned = route.is_some() && routing.pin_for(&host).is_some();
     let route_label = if local {
         "local"
+    } else if pinned {
+        "pin"
     } else {
         route
             .map(|c| match c {
@@ -315,8 +323,11 @@ async fn forward_http(
     if let Err(e) = state.store.note_visit(&host) {
         wlog!("история сайтов: {e:#}");
     }
+    let pinned = route.is_some() && routing.pin_for(&host).is_some();
     let route_label = if local {
         "local"
+    } else if pinned {
+        "pin"
     } else {
         route
             .map(|c| match c {

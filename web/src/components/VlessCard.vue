@@ -23,7 +23,7 @@ import Label from '@/components/ui/Label.vue'
 import OverflowMenu from '@/components/ui/OverflowMenu.vue'
 import Textarea from '@/components/ui/Textarea.vue'
 
-defineProps({ s: { type: Object, required: true } })
+const props = defineProps({ s: { type: Object, required: true } })
 
 const query = useXrayConfigsQuery()
 const configs = computed(() => query.data.value?.configs || [])
@@ -110,8 +110,18 @@ async function useConfig(item) {
   }
 }
 
+function pinnedCount(slug) {
+  return Object.values(props.s.domainXrayProfiles || {}).filter(
+    (value) => value === slug,
+  ).length
+}
+
 async function removeConfig(item) {
-  if (!confirm(`Удалить конфиг «${item.name}»?`)) return
+  const pinned = pinnedCount(item.slug)
+  const warning = pinned
+    ? `\nНа профиле закреплено доменов: ${pinned}. Они будут блокироваться, пока вы не выберете другой профиль.`
+    : ''
+  if (!confirm(`Удалить конфиг «${item.name}»?${warning}`)) return
   removingSlug.value = item.slug
   try {
     await removeAction.mutateAsync(item.slug)
@@ -166,7 +176,7 @@ async function testAll() {
   <Card
     data-testid="xray-configs"
     title="Xray: VLESS / Outline"
-    description="Сохранённые VLESS, VMess, Trojan и Shadowsocks/Outline. Активный конфиг использует канал Xray."
+    description="Сохранённые VLESS, VMess, Trojan и Shadowsocks/Outline. Активный конфиг — глобальный; отдельным доменам можно закрепить свой профиль в «Маршрутизации»."
   >
     <template #icon>
       <Activity class="h-4 w-4 text-primary" />

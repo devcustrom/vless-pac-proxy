@@ -529,6 +529,123 @@ test('маршрутизация: один авто-список и маршру
   await page.unrouteAll({ behavior: 'ignoreErrors' })
 })
 
+test('маршрутизация: Xray-профиль закрепляется за доменом', async ({ page }) => {
+  const pins = { 'chatgpt.com': 'global' }
+  await page.route('**/api/status', async (request) => {
+    const response = await request.fetch()
+    const data = await response.json()
+    data.extra = ['chatgpt.com']
+    data.directDomains = []
+    data.vpnOnly = []
+    data.autoRoutes = {}
+    data.domainXrayProfiles = { ...pins }
+    await request.fulfill({ response, json: data })
+  })
+  await page.route('**/api/xray/configs', async (request) => {
+    await request.fulfill({
+      json: {
+        configs: [
+          {
+            slug: 'global',
+            name: 'Global VLESS',
+            protocol: 'vless',
+            address: '1.1.1.1',
+            port: 443,
+            active: true,
+            valid: true,
+            dynamic: false,
+          },
+          {
+            slug: 'profile-e2e',
+            name: 'E2E Pinned',
+            protocol: 'vless',
+            address: '2.2.2.2',
+            port: 443,
+            active: false,
+            valid: true,
+            dynamic: false,
+          },
+        ],
+      },
+    })
+  })
+  let requestBody = null
+  await page.route('**/api/xray/domain-profiles', async (request) => {
+    requestBody = request.request().postDataJSON()
+    if (requestBody.action === 'set') pins[requestBody.domain] = requestBody.slug
+    if (requestBody.action === 'remove') delete pins[requestBody.domain]
+    await request.fulfill({ json: { ok: true, pins: [] } })
+  })
+
+  await page.goto('/domains/routing')
+  await expect(page.getByText('Xray · Global VLESS')).toBeVisible()
+  await page.getByRole('button', { name: 'Xray-профиль для chatgpt.com' }).click()
+  await expect(page.getByText('Xray-профиль для chatgpt.com')).toBeVisible()
+  await page.getByRole('button', { name: /E2E Pinned/ }).click()
+  await page.getByRole('button', { name: 'Сохранить' }).click()
+  await expect.poll(() => requestBody).toEqual({
+    action: 'set',
+    domain: 'chatgpt.com',
+    slug: 'profile-e2e',
+  })
+
+  await page.getByRole('button', { name: 'Xray-профиль для chatgpt.com' }).click()
+  await page.getByRole('button', { name: 'Без отдельного закрепления' }).click()
+  await page.getByRole('button', { name: 'Сохранить' }).click()
+  await expect.poll(() => requestBody).toEqual({
+    action: 'remove',
+    domain: 'chatgpt.com',
+  })
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+})
+
+test('API: закрепление Xray-профиля переживает удаление профиля', async ({ page }) => {
+  const headers = { 'X-WPC': '1' }
+  const add = await page.request.post(`${PANEL}/api/xray/configs`, {
+    headers,
+    data: {
+      action: 'add',
+      name: 'Pin API',
+      link: 'vless://a1b2c3d4-1111-2222-3333-444455556666@1.2.3.4:443?security=tls#PinAPI',
+    },
+  })
+  expect(add.ok()).toBeTruthy()
+  const slug = (await add.json()).slug
+  let removed = false
+  try {
+    let response = await page.request.post(`${PANEL}/api/xray/domain-profiles`, {
+      headers,
+      data: { action: 'set', domain: 'pin-api.test', slug },
+    })
+    expect(response.ok()).toBeTruthy()
+    let status = await (await page.request.get(`${PANEL}/api/status`)).json()
+    expect(status.domainXrayProfiles).toEqual({ 'pin-api.test': slug })
+    expect(status.extra).toContain('pin-api.test')
+    expect(status.directDomains).not.toContain('pin-api.test')
+    expect(status.vpnOnly).not.toContain('pin-api.test')
+
+    response = await page.request.post(`${PANEL}/api/xray/configs`, {
+      headers,
+      data: { action: 'remove', slug },
+    })
+    expect(response.ok()).toBeTruthy()
+    removed = true
+    status = await (await page.request.get(`${PANEL}/api/status`)).json()
+    expect(status.domainXrayProfiles).toEqual({ 'pin-api.test': slug })
+  } finally {
+    await page.request.post(`${PANEL}/api/xray/domain-profiles`, {
+      headers,
+      data: { action: 'remove', domain: 'pin-api.test' },
+    })
+    if (!removed) {
+      await page.request.post(`${PANEL}/api/xray/configs`, {
+        headers,
+        data: { action: 'remove', slug },
+      })
+    }
+  }
+})
+
 test('router: deep links, back/forward и выключенный плагин', async ({ page }) => {
   await page.goto('/channels')
   await expect(page).toHaveURL(/\/channels$/)

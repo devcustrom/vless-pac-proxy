@@ -1,13 +1,14 @@
 <script setup>
 import { computed, ref } from 'vue'
-import { Activity, ListFilter, Pin, Plus, Trash2 } from 'lucide-vue-next'
+import { Activity, ListFilter, Pin, Plus, Server, Trash2 } from 'lucide-vue-next'
 import { api, notify, post } from '@/lib/store'
-import { useActionMutation } from '@/lib/queries'
+import { useActionMutation, useXrayConfigsQuery } from '@/lib/queries'
 import Card from '@/components/ui/Card.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import DomainAddForm from '@/components/DomainAddForm.vue'
+import DomainXrayProfileDialog from '@/components/DomainXrayProfileDialog.vue'
 
 const props = defineProps({ s: { type: Object, required: true } })
 
@@ -25,17 +26,31 @@ const checkAction = useActionMutation(
   (domain) => api('/api/routes/check', domain ? { domain } : {}),
   [['status']],
 )
+const profileAction = useActionMutation(
+  ({ domain, slug }) =>
+    post('/api/xray/domain-profiles', {
+      action: slug ? 'set' : 'remove',
+      domain,
+      ...(slug ? { slug } : {}),
+    }),
+  [['status'], ['xray-configs'], ['domain-profiles']],
+)
+const xrayQuery = useXrayConfigsQuery()
 
 const addOpen = ref(false)
 const addDirect = ref(false)
 const checking = ref('')
 const removing = ref('')
 const pinning = ref('')
+const profileOpen = ref(false)
+const profileDomain = ref('')
 
 const autoDomains = computed(() => props.s.extra || [])
 const directDomains = computed(() => props.s.directDomains || [])
 const routes = computed(() => props.s.autoRoutes || {})
 const vpnOnly = computed(() => new Set(props.s.vpnOnly || []))
+const pins = computed(() => props.s.domainXrayProfiles || {})
+const xrayConfigs = computed(() => xrayQuery.data.value?.configs || [])
 
 function isVpnOnly(domain) {
   return vpnOnly.value.has(domain)
@@ -43,6 +58,41 @@ function isVpnOnly(domain) {
 
 function routeInfo(domain) {
   return routes.value[domain] || null
+}
+
+function pinFor(domain) {
+  let current = String(domain || '').toLowerCase()
+  while (current.includes('.')) {
+    if (pins.value[current]) return { domain: current, slug: pins.value[current] }
+    current = current.slice(current.indexOf('.') + 1)
+  }
+  return null
+}
+
+function profileConfig(slug) {
+  return xrayConfigs.value.find((item) => item.slug === slug) || null
+}
+
+function profileTitle(domain) {
+  const pin = pinFor(domain)
+  if (!pin) return 'Закрепить конкретный Xray-профиль'
+  return `Xray-профиль: ${profileConfig(pin.slug)?.name || pin.slug}`
+}
+
+function openProfile(domain) {
+  profileDomain.value = domain
+  profileOpen.value = true
+}
+
+async function saveProfile(slug) {
+  const domain = profileDomain.value
+  try {
+    await profileAction.mutateAsync({ domain, slug })
+    notify(slug ? `${domain}: профиль закреплён` : `${domain}: закрепление снято`)
+    profileOpen.value = false
+  } catch {
+    /* тост показан */
+  }
 }
 
 function pinnedChannel(domain) {
@@ -59,6 +109,14 @@ function pinnedChannel(domain) {
 }
 
 function routeBadge(domain) {
+  const pin = pinFor(domain)
+  if (pin) {
+    const config = profileConfig(pin.slug)
+    if (!config || !config.valid) {
+      return { variant: 'destructive', text: 'Xray · профиль недоступен' }
+    }
+    return { variant: 'success', text: `Xray · ${config.name}` }
+  }
   if (isVpnOnly(domain)) {
     return { variant: 'success', text: `Всегда VPN · ${pinnedChannel(domain)}` }
   }
@@ -73,6 +131,16 @@ function routeBadge(domain) {
 }
 
 function routeTitle(domain) {
+  const pin = pinFor(domain)
+  if (pin) {
+    const config = profileConfig(pin.slug)
+    const name = config?.name || pin.slug
+    const scope =
+      pin.domain === domain ? '' : ` (правило для ${pin.domain})`
+    return config?.valid
+      ? `Xray-профиль: ${name}${scope}\nПравило «Напрямую» имеет приоритет`
+      : `Профиль ${pin.slug}${scope} удалён или невалиден — домен будет блокироваться`
+  }
   if (isVpnOnly(domain)) {
     return 'Всегда через VPN: прямой ответ 200 может быть региональной заглушкой'
   }
@@ -200,8 +268,8 @@ async function checkAll() {
           <p class="text-xs text-muted-foreground">
             Проверяем напрямую, через Zapret, WireGuard и VLESS — выбираем самый быстрый
             рабочий путь. Кнопка с булавкой закрепляет домен за VPN, если прямой ответ 200
-            на самом деле является региональной заглушкой. Поддомены учитываются
-            автоматически.
+            на самом деле является региональной заглушкой. Кнопка с сервером закрепляет
+            конкретный Xray-профиль. Поддомены учитываются автоматически.
           </p>
           <ul v-if="autoDomains.length" class="divide-y rounded-lg border">
             <li
@@ -218,6 +286,19 @@ async function checkAll() {
                 >
                   {{ routeBadge(item).text }}
                 </Badge>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  :disabled="!!checking || !!removing || !!pinning || profileAction.isLoading.value"
+                  :aria-label="`Xray-профиль для ${item}`"
+                  :title="profileTitle(item)"
+                  @click="openProfile(item)"
+                >
+                  <Server
+                    class="h-3.5 w-3.5"
+                    :class="pinFor(item) ? 'fill-current text-primary' : ''"
+                  />
+                </Button>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -320,5 +401,15 @@ async function checkAll() {
         :disabled="!!removing"
       />
     </Dialog>
+
+    <DomainXrayProfileDialog
+      :open="profileOpen"
+      :domain="profileDomain"
+      :configs="xrayConfigs"
+      :pins="pins"
+      :busy="profileAction.isLoading.value"
+      @close="profileOpen = false"
+      @save="saveProfile"
+    />
   </Card>
 </template>

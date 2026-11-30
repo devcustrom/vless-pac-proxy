@@ -169,7 +169,208 @@ fn chain_outbound(
     })
 }
 
+const PIN_PREFIX: &str = "wpc-pin-";
+const BLOCK_TAG: &str = "wpc-block";
+static RENDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn first_outbound(config: &Value) -> Option<Value> {
+    config.get("outbounds")?.as_array()?.first().cloned()
+}
+
+fn strip_dialer_proxy(outbound: &mut Value) {
+    if let Some(sockopt) = outbound.pointer_mut("/streamSettings/sockopt") {
+        if let Some(map) = sockopt.as_object_mut() {
+            map.remove("dialerProxy");
+        }
+    }
+}
+
+fn set_dialer_proxy(outbound: &mut Value, tag: &str) {
+    let Some(outbound) = outbound.as_object_mut() else {
+        return;
+    };
+    let stream = outbound
+        .entry("streamSettings")
+        .or_insert_with(|| json!({}));
+    let Some(stream) = stream.as_object_mut() else {
+        return;
+    };
+    let sockopt = stream.entry("sockopt").or_insert_with(|| json!({}));
+    if let Some(sockopt) = sockopt.as_object_mut() {
+        sockopt.insert("dialerProxy".into(), json!(tag));
+    }
+}
+
+fn chain_for_pinned(store: &crate::store::Store, slug: &str, config: &Value) -> Option<Value> {
+    let outbounds = config.get("outbounds")?.as_array()?;
+    if let Some(chain) = outbounds
+        .iter()
+        .find(|item| item.get("tag").and_then(Value::as_str) == Some(link::CHAIN_TAG))
+    {
+        return Some(chain.clone());
+    }
+    let first = outbounds.first()?;
+    if first.get("protocol").and_then(Value::as_str) != Some("shadowsocks") {
+        let mut chain = first.clone();
+        strip_dialer_proxy(&mut chain);
+        chain["tag"] = json!(link::CHAIN_TAG);
+        return Some(chain);
+    }
+    let mut chain = chain_outbound(store, slug, config)?;
+    strip_dialer_proxy(&mut chain);
+    chain["tag"] = json!(link::CHAIN_TAG);
+    Some(chain)
+}
+
+/// Adds one outbound per pinned profile and Xray rules selecting it by host.
+fn render_with_pins(
+    store: &crate::store::Store,
+    active_slug: &str,
+    config: &Value,
+) -> Result<Value> {
+    let pins = store.domain_xray_profiles()?;
+    if pins.is_empty() {
+        return Ok(config.clone());
+    }
+
+    let mut merged = config.clone();
+    let mut outbounds = merged
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let Some(active) = outbounds.first_mut() else {
+        anyhow::bail!("в активном Xray-конфиге нет outbound");
+    };
+    if active.get("tag").and_then(Value::as_str).is_none() {
+        active["tag"] = json!("wpc-active");
+    }
+    let active_tag = active
+        .get("tag")
+        .and_then(Value::as_str)
+        .unwrap_or("wpc-active")
+        .to_string();
+    let base_len = outbounds.len();
+
+    let mut pinned_tags = std::collections::HashMap::new();
+    let mut needs_chain = false;
+    for row in &pins {
+        if row.slug == active_slug || pinned_tags.contains_key(&row.slug) {
+            continue;
+        }
+        let Some(text) = store.xray_profile(&row.slug)? else {
+            continue;
+        };
+        let Ok(profile) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if info_from_config(&profile).is_none() {
+            continue;
+        }
+        let Some(mut outbound) = first_outbound(&profile) else {
+            continue;
+        };
+        strip_dialer_proxy(&mut outbound);
+        let is_ss = outbound.get("protocol").and_then(Value::as_str) == Some("shadowsocks");
+        needs_chain |= is_ss;
+        let tag = format!("{PIN_PREFIX}{}", row.slug);
+        outbound["tag"] = json!(tag);
+        pinned_tags.insert(row.slug.clone(), tag);
+        outbounds.push(outbound);
+    }
+
+    if needs_chain {
+        if let Some(chain) = chain_for_pinned(store, active_slug, &merged) {
+            let chain_tag = chain
+                .get("tag")
+                .and_then(Value::as_str)
+                .unwrap_or(link::CHAIN_TAG)
+                .to_string();
+            let already = outbounds
+                .iter()
+                .any(|item| item.get("tag").and_then(Value::as_str) == Some(chain_tag.as_str()));
+            if !already {
+                outbounds.push(chain);
+            }
+            for outbound in outbounds.iter_mut().skip(base_len) {
+                if outbound.get("protocol").and_then(Value::as_str) == Some("shadowsocks") {
+                    set_dialer_proxy(outbound, &chain_tag);
+                }
+            }
+        }
+    }
+
+    let has_invalid_pin = pins
+        .iter()
+        .any(|row| row.slug != active_slug && !pinned_tags.contains_key(&row.slug));
+    if has_invalid_pin {
+        outbounds.push(json!({ "tag": BLOCK_TAG, "protocol": "blackhole" }));
+    }
+
+    let mut ordered = pins.clone();
+    ordered.sort_by(|left, right| {
+        right
+            .domain
+            .split('.')
+            .count()
+            .cmp(&left.domain.split('.').count())
+            .then_with(|| right.domain.len().cmp(&left.domain.len()))
+    });
+    let mut rules = Vec::with_capacity(ordered.len());
+    for row in ordered {
+        let tag = if row.slug == active_slug {
+            active_tag.clone()
+        } else {
+            pinned_tags
+                .get(&row.slug)
+                .cloned()
+                .unwrap_or_else(|| BLOCK_TAG.to_string())
+        };
+        rules.push(json!({
+            "type": "field",
+            "domain": [format!("domain:{}", row.domain)],
+            "outboundTag": tag
+        }));
+    }
+
+    merged["outbounds"] = json!(outbounds);
+    merged["inbounds"] = json!([{
+        "listen": "127.0.0.1",
+        "port": crate::vless::XRAY_HTTP_PORT,
+        "protocol": "http",
+        "settings": { "allowTransparent": false }
+    }]);
+    let mut routing = merged.get("routing").cloned().unwrap_or_else(|| json!({}));
+    if routing.get("domainStrategy").is_none() {
+        routing["domainStrategy"] = json!("AsIs");
+    }
+    if let Some(existing) = routing.get("rules").and_then(Value::as_array).cloned() {
+        rules.extend(existing);
+    }
+    routing["rules"] = json!(rules);
+    merged["routing"] = routing;
+    wlog!(
+        "Xray: применено закреплений профилей — {}",
+        store.domain_xray_profiles()?.len()
+    );
+    Ok(merged)
+}
+
+fn write_active_if_changed(dir: &Path, config: &Value) -> Result<()> {
+    let target = crate::paths::in_dir(dir, "xray-config.json")?;
+    let bytes = serde_json::to_vec_pretty(config)?;
+    if let Ok(existing) = std::fs::read(&target) {
+        if existing == bytes {
+            return Ok(());
+        }
+    }
+    write_active_config(dir, config)
+}
+
 fn write_active_from_store(store: &crate::store::Store, dir: &Path, slug: &str) -> Result<()> {
+    let _guard = RENDER_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("блокировка рендера Xray повреждена"))?;
     let text = store
         .xray_profile(slug)?
         .with_context(|| format!("конфиг {slug} не найден"))?;
@@ -181,7 +382,8 @@ fn write_active_from_store(store: &crate::store::Store, dir: &Path, slug: &str) 
             config = chained;
         }
     }
-    write_active_config(dir, &config)
+    config = render_with_pins(store, slug, &config)?;
+    write_active_if_changed(dir, &config)
 }
 
 pub fn list(store: &crate::store::Store, _dir: &Path) -> Result<Vec<XrayConfigInfo>> {
@@ -261,7 +463,7 @@ pub fn add_parsed(
     )?;
     if first {
         store.activate_xray_profile(&slug, true)?;
-        write_active_config(dir, &config)?;
+        write_active_from_store(store, dir, &slug)?;
     }
     Ok(slug)
 }
@@ -294,6 +496,7 @@ pub fn remove(
     slug: &str,
 ) -> Result<(bool, Option<String>)> {
     validate_slug(slug)?;
+    let pinned = store.pinned_domains_for_slug(slug).unwrap_or(0);
     let (was_active, next) = store.delete_xray_profile(slug)?;
     if was_active {
         match next.as_deref() {
@@ -307,6 +510,10 @@ pub fn remove(
                     let _ = std::fs::remove_file(dir.join(name));
                 }
             }
+        }
+    } else if pinned > 0 {
+        if let Some(active) = active_slug(store) {
+            write_active_from_store(store, dir, &active)?;
         }
     }
     Ok((was_active, next))
@@ -508,6 +715,36 @@ mod tests {
         link::parse_any(&format!("ss://YWVzLTI1Ni1nY206cGFzcw==@{host}:{port}#Test")).unwrap()
     }
 
+    fn vless(host: &str, port: u16) -> link::ParsedLink {
+        link::parse_any(&format!(
+            "vless://a1b2c3d4-1111-2222-3333-444455556666@{host}:{port}?security=tls#VLESS"
+        ))
+        .unwrap()
+    }
+
+    fn read_config(dir: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("xray-config.json")).unwrap())
+            .unwrap()
+    }
+
+    fn rule_target<'a>(config: &'a Value, domain: &str) -> Option<&'a str> {
+        let expected = format!("domain:{domain}");
+        config["routing"]["rules"]
+            .as_array()?
+            .iter()
+            .find(|rule| {
+                rule["domain"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.as_str() == Some(expected.as_str()))
+                    })
+                    .unwrap_or(false)
+            })
+            .and_then(|rule| rule["outboundTag"].as_str())
+    }
+
     #[test]
     fn manages_active_configs() {
         let dir = temp();
@@ -582,6 +819,103 @@ mod tests {
         );
         assert_eq!(outbounds[1]["tag"], link::CHAIN_TAG);
         assert_eq!(outbounds[1]["protocol"], "vless");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_profiles_are_rendered_with_domain_rules() {
+        let dir = temp();
+        let store = crate::store::Store::open(&dir).unwrap();
+        let active = vless("1.2.3.4", 443);
+        let active_slug = add_parsed(&store, &dir, "Active", &active, false).unwrap();
+        let pinned = vless("5.6.7.8", 443);
+        let pinned_slug = add_parsed(&store, &dir, "Pinned", &pinned, false).unwrap();
+        store
+            .set_domain_xray_profile("example.com", &pinned_slug)
+            .unwrap();
+        store
+            .set_domain_xray_profile("active.test", &active_slug)
+            .unwrap();
+        activate(&store, &dir, &active_slug).unwrap();
+
+        let config = read_config(&dir);
+        let outbounds = config["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds.len(), 2);
+        assert_eq!(outbounds[0]["tag"], "vless-out");
+        let pinned_tag = format!("wpc-pin-{pinned_slug}");
+        assert!(outbounds.iter().any(|item| item["tag"] == pinned_tag));
+        assert_eq!(
+            rule_target(&config, "example.com"),
+            Some(pinned_tag.as_str())
+        );
+        assert_eq!(rule_target(&config, "active.test"), Some("vless-out"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_pin_renders_blackhole_instead_of_falling_back() {
+        let dir = temp();
+        let store = crate::store::Store::open(&dir).unwrap();
+        add_parsed(&store, &dir, "Active", &vless("1.2.3.4", 443), false).unwrap();
+        let pinned_slug =
+            add_parsed(&store, &dir, "Pinned", &vless("5.6.7.8", 443), false).unwrap();
+        store
+            .set_domain_xray_profile("blocked.test", &pinned_slug)
+            .unwrap();
+        remove(&store, &dir, &pinned_slug).unwrap();
+        assert_eq!(
+            store
+                .domain_xray_profile("blocked.test")
+                .unwrap()
+                .as_deref(),
+            Some(pinned_slug.as_str())
+        );
+
+        let config = read_config(&dir);
+        assert!(config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["tag"] == "wpc-block"));
+        assert_eq!(rule_target(&config, "blocked.test"), Some("wpc-block"));
+        assert!(store.active_xray_profile().unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_shadowsocks_reuses_vpn_chain() {
+        let dir = temp();
+        let store = crate::store::Store::open(&dir).unwrap();
+        let active_slug =
+            add_parsed(&store, &dir, "Active", &vless("1.2.3.4", 443), false).unwrap();
+        let outline_slug =
+            add_parsed(&store, &dir, "Outline", &parsed("5.6.7.8", 8388), true).unwrap();
+        store
+            .set_domain_xray_profile("outline.test", &outline_slug)
+            .unwrap();
+        activate(&store, &dir, &active_slug).unwrap();
+
+        let config = read_config(&dir);
+        let outbounds = config["outbounds"].as_array().unwrap();
+        let pinned_tag = format!("wpc-pin-{outline_slug}");
+        let pinned = outbounds
+            .iter()
+            .find(|item| item["tag"] == pinned_tag)
+            .expect("pinned outbound");
+        assert_eq!(pinned["protocol"], "shadowsocks");
+        assert_eq!(
+            pinned["streamSettings"]["sockopt"]["dialerProxy"],
+            link::CHAIN_TAG
+        );
+        let chain = outbounds
+            .iter()
+            .find(|item| item["tag"] == link::CHAIN_TAG)
+            .expect("chain outbound");
+        assert_eq!(chain["protocol"], "vless");
+        assert_eq!(
+            rule_target(&config, "outline.test"),
+            Some(pinned_tag.as_str())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

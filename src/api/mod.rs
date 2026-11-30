@@ -142,6 +142,10 @@ pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
             "/api/xray/configs",
             get(xray_configs_get).post(xray_configs_post),
         )
+        .route(
+            "/api/xray/domain-profiles",
+            get(domain_profiles_get).post(domain_profiles_post),
+        )
         .route("/api/wg", post(wg_config))
         .route("/api/wg/configs", get(wg_configs_get).post(wg_configs_post))
         .route("/api/refresh", post(refresh_lists))
@@ -2001,6 +2005,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "extra": extra,
         "directDomains": direct_domains,
         "vpnOnly": vpn_only,
+        "domainXrayProfiles": st.domain_xray_profiles_snapshot(),
         "checks": checks,
         "visited": visited,
         "visitedTotal": visited_total,
@@ -2098,6 +2103,12 @@ async fn extra(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Resp
         crate::route_auto::spawn_check_one(st.clone(), domain.clone());
     } else if action == "remove" || action == "direct-add" {
         crate::route_auto::remove_decision(&st, &domain);
+        if matches!(st.clear_domain_xray_profile(&domain), Ok(true)) {
+            if let Err(e) = crate::vless::configs::materialize_active(&st.store, &st.dir) {
+                wlog!("Xray: не удалось пересобрать конфиг после снятия закрепления — {e:#}");
+            }
+            restart_xray_if_enabled(&st);
+        }
     }
     spawn_refresh(&st);
     Json(json!({
@@ -2190,12 +2201,28 @@ async fn xray_configs_post(State(st): State<Arc<AppState>>, Json(body): Json<Val
             .await;
             match result {
                 Ok((slug, active)) => {
-                    if active {
-                        clear_pool_active(&st);
+                    let pinned = st.store.pinned_domains_for_slug(&slug).unwrap_or(0);
+                    if active || pinned > 0 {
+                        if active {
+                            clear_pool_active(&st);
+                        }
+                        if let Err(e) =
+                            crate::vless::configs::materialize_active(&st.store, &st.dir)
+                        {
+                            wlog!("Xray: не удалось пересобрать конфиг после добавления — {e:#}");
+                        }
                         restart_xray_if_enabled(&st);
-                        crate::vless::configs::log_active(&st.store, &st.dir, &slug);
+                        if active {
+                            crate::vless::configs::log_active(&st.store, &st.dir, &slug);
+                        }
                     }
-                    Json(json!({ "ok": true, "slug": slug, "active": active })).into_response()
+                    Json(json!({
+                        "ok": true,
+                        "slug": slug,
+                        "active": active,
+                        "pinnedDomains": pinned,
+                    }))
+                    .into_response()
                 }
                 Err(e) => (
                     StatusCode::BAD_REQUEST,
@@ -2217,27 +2244,37 @@ async fn xray_configs_post(State(st): State<Arc<AppState>>, Json(body): Json<Val
             )
                 .into_response(),
         },
-        "remove" => match crate::vless::configs::remove(&st.store, &st.dir, slug) {
-            Ok((was_active, next)) => {
-                if slug == crate::vless::configs::POOL_SLUG {
-                    clear_pool_active(&st);
-                }
-                if was_active {
-                    if next.is_some() {
-                        restart_xray_if_enabled(&st);
-                    } else {
-                        st.xr.stop();
+        "remove" => {
+            let pinned = st.store.pinned_domains_for_slug(slug).unwrap_or(0);
+            match crate::vless::configs::remove(&st.store, &st.dir, slug) {
+                Ok((was_active, next)) => {
+                    if slug == crate::vless::configs::POOL_SLUG {
+                        clear_pool_active(&st);
                     }
+                    if was_active {
+                        if next.is_some() {
+                            restart_xray_if_enabled(&st);
+                        } else {
+                            st.xr.stop();
+                        }
+                    } else if pinned > 0 {
+                        restart_xray_if_enabled(&st);
+                    }
+                    wlog!("Xray: конфиг «{slug}» удалён");
+                    Json(json!({
+                        "ok": true,
+                        "active": next,
+                        "pinnedDomains": pinned,
+                    }))
+                    .into_response()
                 }
-                wlog!("Xray: конфиг «{slug}» удалён");
-                Json(json!({ "ok": true, "active": next })).into_response()
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("{e:#}") })),
+                )
+                    .into_response(),
             }
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("{e:#}") })),
-            )
-                .into_response(),
-        },
+        }
         "test" => match crate::vless::configs::test(&st.store, &st.dir, slug).await {
             Ok((ms, ip)) => Json(json!({ "ok": true, "ms": ms, "ip": ip })).into_response(),
             Err(e) => (
@@ -2249,6 +2286,121 @@ async fn xray_configs_post(State(st): State<Arc<AppState>>, Json(body): Json<Val
         _ => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "action должен быть add|use|remove|test" })),
+        )
+            .into_response(),
+    }
+}
+
+fn pinned_profiles_json(st: &AppState) -> Value {
+    let pins = st
+        .store
+        .domain_xray_profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| json!({ "domain": row.domain, "slug": row.slug }))
+        .collect::<Vec<_>>();
+    json!({ "pins": pins })
+}
+
+async fn domain_profiles_get(State(st): State<Arc<AppState>>) -> Response {
+    Json(pinned_profiles_json(&st)).into_response()
+}
+
+async fn domain_profiles_post(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let action = body
+        .get("action")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let Some(domain) = body
+        .get("domain")
+        .and_then(|value| value.as_str())
+        .and_then(crate::lists::normalize_pin_domain)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "некорректный домен" })),
+        )
+            .into_response();
+    };
+    match action {
+        "set" => {
+            let Some(slug) = body.get("slug").and_then(|value| value.as_str()) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "нужен slug профиля" })),
+                )
+                    .into_response();
+            };
+            if slug == crate::vless::configs::POOL_SLUG {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "конфиг пула нельзя закрепить: он меняется автоматически" })),
+                )
+                    .into_response();
+            }
+            let valid = crate::vless::configs::list(&st.store, &st.dir)
+                .ok()
+                .and_then(|items| items.into_iter().find(|item| item.slug == slug));
+            if !valid.as_ref().map(|item| item.valid).unwrap_or(false) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "профиль не найден или невалиден" })),
+                )
+                    .into_response();
+            }
+            let sets = match st.set_domain_xray_profile(&domain, slug) {
+                Ok(sets) => sets,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("{e:#}") })),
+                    )
+                        .into_response();
+                }
+            };
+            crate::zapret::sync_domains(&st, &sets.extra);
+            if let Err(e) = crate::vless::configs::materialize_active(&st.store, &st.dir) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("не удалось пересобрать Xray: {e:#}") })),
+                )
+                    .into_response();
+            }
+            restart_xray_if_enabled(&st);
+            spawn_refresh(&st);
+            wlog!("Xray: домен {domain} закреплён за профилем «{slug}»");
+            Json(json!({ "ok": true, "pins": pinned_profiles_json(&st)["pins"] })).into_response()
+        }
+        "remove" => {
+            let changed = match st.clear_domain_xray_profile(&domain) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("{e:#}") })),
+                    )
+                        .into_response();
+                }
+            };
+            if changed {
+                if let Err(e) = crate::vless::configs::materialize_active(&st.store, &st.dir) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("не удалось пересобрать Xray: {e:#}") })),
+                    )
+                        .into_response();
+                }
+                restart_xray_if_enabled(&st);
+                wlog!("Xray: домен {domain} отвязан от профиля");
+            }
+            Json(json!({ "ok": true, "pins": pinned_profiles_json(&st)["pins"] })).into_response()
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "action должен быть set|remove" })),
         )
             .into_response(),
     }

@@ -73,6 +73,13 @@ pub fn validate_hostname(raw: &str) -> Option<String> {
     Some(d)
 }
 
+/// Normalizes a host for per-domain profile pins. Matches the user domain
+/// lists: lowercase, no trailing dot, no leading `www.`.
+pub fn normalize_pin_domain(raw: &str) -> Option<String> {
+    let domain = validate_hostname(raw)?;
+    Some(domain.strip_prefix("www.").unwrap_or(&domain).to_string())
+}
+
 pub fn normalize_domain(line: &str) -> Option<String> {
     let mut d = line.trim().to_lowercase();
     if d.is_empty() || d.starts_with('#') || d.starts_with('!') || d.starts_with(';') {

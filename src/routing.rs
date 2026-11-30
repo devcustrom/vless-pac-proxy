@@ -51,6 +51,8 @@ pub struct Routing {
     pub direct_override: HashSet<String>,
     /// Домены, которые всегда идут через VPN, даже если прямой ответ 200.
     pub vpn_only: HashSet<String>,
+    /// Домены, закреплённые за конкретным сохранённым Xray-профилем.
+    pub pins: HashMap<String, String>,
     /// Домены, для которых автопроверка уже выбрала маршрут.
     pub auto: HashMap<String, AutoChoice>,
     pub vpn_default: Channel,
@@ -75,6 +77,11 @@ impl Routing {
         if self.is_direct_override(&host) {
             return None;
         }
+        // A profile pin always goes to Xray and is never swapped to another
+        // channel by health-based fallback.
+        if self.pin_for(&host).is_some() {
+            return Some(Channel::Vless);
+        }
         if let Some(route) = self.vpn_only_channel(&host) {
             return Some(route);
         }
@@ -89,6 +96,22 @@ impl Routing {
         loop {
             if self.proxied.contains(current) {
                 return Some(self.available(self.vpn_default));
+            }
+            match current.find('.') {
+                Some(i) => current = &current[i + 1..],
+                None => break,
+            }
+        }
+        None
+    }
+
+    /// Наиболее специфичный закреплённый Xray-профиль для домена.
+    pub fn pin_for(&self, host_raw: &str) -> Option<&str> {
+        let host = normalize(host_raw)?;
+        let mut current = host.as_str();
+        loop {
+            if let Some(slug) = self.pins.get(current) {
+                return Some(slug.as_str());
             }
             match current.find('.') {
                 Some(i) => current = &current[i + 1..],
@@ -218,6 +241,7 @@ mod tests {
             proxied: set(&["example.com", "claude.ai", "chatgpt.com"]),
             direct_override: set(&["gosuslugi.ru"]),
             vpn_only: set(&["vpn-only.test"]),
+            pins: HashMap::new(),
             auto: auto(&[
                 ("chatgpt.com", AutoChannel::Vless),
                 ("direct-auto.test", AutoChannel::Direct),
@@ -226,6 +250,30 @@ mod tests {
             wg_healthy: true,
             vless_healthy: true,
         }
+    }
+
+    #[test]
+    fn pins_override_auto_and_are_not_swapped_by_health() {
+        let mut r = routing();
+        r.pins.insert("pinned.test".into(), "profile-main".into());
+        r.pins
+            .insert("sub.pinned.test".into(), "profile-sub".into());
+        r.auto = auto(&[
+            ("pinned.test", AutoChannel::Wireguard),
+            ("sub.pinned.test", AutoChannel::Wireguard),
+        ]);
+        r.wg_healthy = true;
+        r.vless_healthy = false;
+
+        assert_eq!(r.pin_for("pinned.test"), Some("profile-main"));
+        assert_eq!(r.pin_for("a.pinned.test"), Some("profile-main"));
+        assert_eq!(r.pin_for("sub.pinned.test"), Some("profile-sub"));
+        assert_eq!(r.route_for("pinned.test"), Some(Channel::Vless));
+        assert_eq!(r.route_for("a.pinned.test"), Some(Channel::Vless));
+        assert_eq!(r.route_for("sub.pinned.test"), Some(Channel::Vless));
+
+        r.direct_override.insert("pinned.test".into());
+        assert_eq!(r.route_for("pinned.test"), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::routing::AutoChannel;
 use crate::state::CheckEntry;
 
 const DB_FILE: &str = "wireproxy.db";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub const DOMAIN_EXTRA: &str = "extra";
 pub const DOMAIN_DIRECT: &str = "direct";
@@ -36,6 +36,12 @@ pub struct DomainSets {
     pub extra: Vec<String>,
     pub direct: Vec<String>,
     pub vpn_only: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainXrayProfileRow {
+    pub domain: String,
+    pub slug: String,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +185,14 @@ impl Store {
                  );
                  CREATE UNIQUE INDEX IF NOT EXISTS xray_profiles_active
                     ON xray_profiles(active) WHERE active = 1;
+                 CREATE TABLE IF NOT EXISTS domain_xray_profiles (
+                    domain     TEXT PRIMARY KEY,
+                    slug       TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS domain_xray_profiles_slug
+                    ON domain_xray_profiles(slug);
                  CREATE TABLE IF NOT EXISTS pool_state (
                     id          INTEGER PRIMARY KEY CHECK(id = 1),
                     active_link TEXT,
@@ -270,21 +284,7 @@ impl Store {
         let mut sets = load_domain_sets(&tx)?;
         change(&mut sets);
         normalize_domain_sets(&mut sets);
-        let now = chrono::Utc::now().timestamp();
-        tx.execute("DELETE FROM domains", [])?;
-        for (kind, list) in [
-            (DOMAIN_EXTRA, &sets.extra),
-            (DOMAIN_DIRECT, &sets.direct),
-            (DOMAIN_VPN_ONLY, &sets.vpn_only),
-        ] {
-            for (position, domain) in list.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO domains(domain, kind, position, created_at)
-                     VALUES(?1, ?2, ?3, ?4)",
-                    params![domain, kind, position as i64, now],
-                )?;
-            }
-        }
+        write_domain_sets(&tx, &sets)?;
         tx.commit()?;
         Ok(sets)
     }
@@ -596,6 +596,88 @@ impl Store {
         Ok((was_active != 0, next))
     }
 
+    pub fn domain_xray_profiles(&self) -> Result<Vec<DomainXrayProfileRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT domain, slug FROM domain_xray_profiles ORDER BY domain")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DomainXrayProfileRow {
+                domain: row.get(0)?,
+                slug: row.get(1)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn domain_xray_profile(&self, domain: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT slug FROM domain_xray_profiles WHERE domain = ?1")?;
+        let mut rows = stmt.query(params![domain])?;
+        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+    }
+
+    /// Pins a saved Xray profile to a domain and makes sure the domain is in
+    /// the proxied list, not in the direct/VPN-only lists.
+    pub fn set_domain_xray_profile(&self, domain: &str, slug: &str) -> Result<DomainSets> {
+        if slug.trim().is_empty() {
+            anyhow::bail!("домен и профиль обязательны");
+        }
+        let Some(domain) = crate::lists::normalize_pin_domain(domain) else {
+            anyhow::bail!("некорректный домен");
+        };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM xray_profiles WHERE slug = ?1",
+            params![slug],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            anyhow::bail!("профиль {slug} не найден");
+        }
+        let mut sets = load_domain_sets(&tx)?;
+        if !sets.extra.iter().any(|item| item == &domain) {
+            sets.extra.push(domain.clone());
+        }
+        sets.direct.retain(|item| item != &domain);
+        sets.vpn_only.retain(|item| item != &domain);
+        normalize_domain_sets(&mut sets);
+        write_domain_sets(&tx, &sets)?;
+        let now = chrono::Utc::now().timestamp();
+        tx.execute(
+            "INSERT INTO domain_xray_profiles(domain, slug, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?3)
+             ON CONFLICT(domain) DO UPDATE SET slug = excluded.slug,
+                                              updated_at = excluded.updated_at",
+            params![domain, slug, now],
+        )?;
+        tx.commit()?;
+        Ok(sets)
+    }
+
+    pub fn clear_domain_xray_profile(&self, domain: &str) -> Result<bool> {
+        let Some(domain) = crate::lists::normalize_pin_domain(domain) else {
+            return Ok(false);
+        };
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM domain_xray_profiles WHERE domain = ?1",
+            params![domain],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn pinned_domains_for_slug(&self, slug: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM domain_xray_profiles WHERE slug = ?1",
+            params![slug],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn note_visit(&self, domain: &str) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let conn = self.conn.lock().unwrap();
@@ -839,6 +921,25 @@ fn load_domain_sets(conn: &Connection) -> Result<DomainSets> {
     })
 }
 
+fn write_domain_sets(conn: &Connection, sets: &DomainSets) -> Result<()> {
+    let now = chrono::Utc::now().timestamp();
+    conn.execute("DELETE FROM domains", [])?;
+    for (kind, list) in [
+        (DOMAIN_EXTRA, &sets.extra),
+        (DOMAIN_DIRECT, &sets.direct),
+        (DOMAIN_VPN_ONLY, &sets.vpn_only),
+    ] {
+        for (position, domain) in list.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO domains(domain, kind, position, created_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![domain, kind, position as i64, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn normalize_domain_sets(sets: &mut DomainSets) {
     for list in [&mut sets.extra, &mut sets.direct, &mut sets.vpn_only] {
         let mut seen = HashSet::new();
@@ -929,6 +1030,69 @@ mod tests {
         }
         let sets = store.domain_sets().unwrap();
         assert_eq!(sets.extra.len(), 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn domain_xray_pins_roundtrip_and_survive_profile_delete() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let config = r#"{"outbounds":[{"tag":"vless-out","protocol":"vless","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[]}]},"streamSettings":{"network":"tcp","security":"tls"}}]}"#;
+        store
+            .insert_xray_profile("main", "Main", config, "vless", "1.2.3.4", 443, false)
+            .unwrap();
+        store
+            .insert_xray_profile("other", "Other", config, "vless", "5.6.7.8", 443, false)
+            .unwrap();
+        store
+            .mutate_domain_sets(|sets| {
+                sets.direct.push("example.com".into());
+                sets.vpn_only.push("example.com".into());
+            })
+            .unwrap();
+
+        let sets = store
+            .set_domain_xray_profile("example.com", "main")
+            .unwrap();
+        assert!(sets.extra.contains(&"example.com".to_string()));
+        assert!(!sets.direct.contains(&"example.com".to_string()));
+        assert!(!sets.vpn_only.contains(&"example.com".to_string()));
+        assert_eq!(
+            store.domain_xray_profile("example.com").unwrap().as_deref(),
+            Some("main")
+        );
+
+        store
+            .set_domain_xray_profile("example.com", "other")
+            .unwrap();
+        assert_eq!(
+            store.domain_xray_profile("example.com").unwrap().as_deref(),
+            Some("other")
+        );
+        assert_eq!(store.pinned_domains_for_slug("other").unwrap(), 1);
+
+        drop(store);
+        let reopened = Store::open(&dir).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            reopened
+                .domain_xray_profile("example.com")
+                .unwrap()
+                .as_deref(),
+            Some("other")
+        );
+        // Deleting a profile is intentionally not a cascade: the pin must
+        // keep blocking the domain instead of silently falling back.
+        reopened.delete_xray_profile("other").unwrap();
+        assert_eq!(
+            reopened
+                .domain_xray_profile("example.com")
+                .unwrap()
+                .as_deref(),
+            Some("other")
+        );
+        assert!(reopened.clear_domain_xray_profile("example.com").unwrap());
+        assert!(!reopened.clear_domain_xray_profile("example.com").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

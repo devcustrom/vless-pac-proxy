@@ -31,6 +31,13 @@ export function useXrayConfigsQuery() {
   })
 }
 
+export function useDomainProfilesQuery() {
+  return useQuery({
+    key: ['domain-profiles'],
+    query: () => getJson('/api/xray/domain-profiles'),
+  })
+}
+
 /**
  * Обёртка над useMutation: тост об ошибке и инвалидация запросов.
  * keys — например [['status'], ['wg-configs']].

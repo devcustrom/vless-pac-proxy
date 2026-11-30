@@ -89,6 +89,9 @@ pub struct AppState {
     /// User-owned domain lists, loaded from SQLite and kept in sync by the
     /// API. Remote auto-lists stay in `Lists` because they are re-downloaded.
     pub domains: Mutex<crate::store::DomainSets>,
+    /// domain -> saved Xray profile slug. Pins survive profile deletion so a
+    /// missing profile blocks the domain instead of silently using another.
+    pub domain_xray_profiles: Mutex<HashMap<String, String>>,
     pub wg: Engine,
     pub xr: Engine,
     pub telegram: crate::telegram::TelegramRuntime,
@@ -136,6 +139,12 @@ impl AppState {
         });
         let local_domains = store.local_domains().unwrap_or_default();
         let domains = store.domain_sets().unwrap_or_default();
+        let domain_xray_profiles = store
+            .domain_xray_profiles()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.domain, row.slug))
+            .collect();
         crate::route_auto::import_legacy_json(&dir, &store);
         crate::storage::materialize::reconcile(&store, &dir, &local_domains)
             .map_err(|error| error.context("материализация конфигов движков"))?;
@@ -156,6 +165,7 @@ impl AppState {
             local_proxy_stop: Mutex::new(None),
             settings: Mutex::new(settings),
             domains: Mutex::new(domains),
+            domain_xray_profiles: Mutex::new(domain_xray_profiles),
             wg,
             xr,
             telegram: crate::telegram::TelegramRuntime::default(),
@@ -212,6 +222,74 @@ impl AppState {
         Ok(sets)
     }
 
+    pub fn domain_xray_profiles_snapshot(&self) -> HashMap<String, String> {
+        self.domain_xray_profiles
+            .lock()
+            .map(|pins| pins.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_domain_xray_profile(
+        &self,
+        domain: &str,
+        slug: &str,
+    ) -> anyhow::Result<crate::store::DomainSets> {
+        let sets = self.store.set_domain_xray_profile(domain, slug)?;
+        if let Ok(mut cached) = self.domains.lock() {
+            *cached = sets.clone();
+        }
+        let key = crate::lists::normalize_pin_domain(domain).unwrap_or_else(|| domain.to_string());
+        if let Ok(mut pins) = self.domain_xray_profiles.lock() {
+            pins.insert(key, slug.to_string());
+        }
+        Ok(sets)
+    }
+
+    pub fn clear_domain_xray_profile(&self, domain: &str) -> anyhow::Result<bool> {
+        let key = crate::lists::normalize_pin_domain(domain).unwrap_or_else(|| domain.to_string());
+        let changed = self.store.clear_domain_xray_profile(domain)?;
+        if changed {
+            if let Ok(mut pins) = self.domain_xray_profiles.lock() {
+                pins.remove(&key);
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn reload_domain_xray_profiles(&self) -> anyhow::Result<()> {
+        let pins = self
+            .store
+            .domain_xray_profiles()?
+            .into_iter()
+            .map(|row| (row.domain, row.slug))
+            .collect();
+        if let Ok(mut cached) = self.domain_xray_profiles.lock() {
+            *cached = pins;
+        }
+        Ok(())
+    }
+
+    /// Most-specific pinned profile for a host, matching the same label-wise
+    /// suffix rules used by direct/vpn-only/auto routing.
+    pub fn pinned_profile_for(&self, host: &str) -> Option<String> {
+        let host = host.trim().to_lowercase().replace(['[', ']'], "");
+        if host.is_empty() || !host.contains('.') {
+            return None;
+        }
+        let pins = self.domain_xray_profiles.lock().ok()?;
+        let mut current = host.as_str();
+        loop {
+            if let Some(slug) = pins.get(current) {
+                return Some(slug.clone());
+            }
+            match current.find('.') {
+                Some(index) => current = &current[index + 1..],
+                None => break,
+            }
+        }
+        None
+    }
+
     pub fn set_local_domains(
         &self,
         list: &[crate::net::local_proxy::LocalDomain],
@@ -264,10 +342,12 @@ impl AppState {
             .lock()
             .map(|domains| domains.vpn_only.iter().cloned().collect())
             .unwrap_or_default();
+        let pins = self.domain_xray_profiles_snapshot();
         crate::routing::Routing {
             proxied,
             direct_override: direct,
             vpn_only,
+            pins,
             auto,
             vpn_default: if settings.vpn_default == "vless" {
                 crate::routing::Channel::Vless

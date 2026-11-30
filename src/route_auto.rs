@@ -438,7 +438,7 @@ pub fn spawn_check_all(st: Arc<AppState>) {
 async fn check_all(st: &Arc<AppState>) {
     let direct = direct_domains(st);
     for domain in auto_domains(st) {
-        if matches_suffix(&direct, &domain) {
+        if matches_suffix(&direct, &domain) || st.pinned_profile_for(&domain).is_some() {
             continue;
         }
         check_and_store(st, &domain).await;
@@ -450,7 +450,9 @@ async fn run_cycle(st: &Arc<AppState>) {
     let direct = direct_domains(st);
     let mut pending: Vec<(String, i64)> = auto_domains(st)
         .into_iter()
-        .filter(|domain| !matches_suffix(&direct, domain))
+        .filter(|domain| {
+            !matches_suffix(&direct, domain) && st.pinned_profile_for(domain).is_none()
+        })
         .map(|domain| {
             let checked = decision_for(st, &domain)
                 .map(|decision| decision.checked_at)

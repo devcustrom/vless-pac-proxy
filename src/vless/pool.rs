@@ -879,11 +879,10 @@ pub fn apply_entry(state: &Arc<AppState>, index: usize) -> Result<link::LinkInfo
         };
         (entry.clone(), entry.link.clone())
     };
+    let parsed = link::parse_any(&entry.link)?;
+    let info = link::link_info(&parsed);
     let _ = crate::vless::configs::clear_active(&state.store);
-    let info = link::save_link(&state.dir, &entry.link)?;
-    if let Ok(parsed) = link::parse_any(&entry.link) {
-        let _ = crate::vless::configs::sync_pool_active(&state.store, &state.dir, &parsed);
-    }
+    crate::vless::configs::sync_pool_active(&state.store, &state.dir, &parsed)?;
     {
         let mut pool = state.pool.lock().unwrap();
         pool.active_link = Some(entry.link.clone());
