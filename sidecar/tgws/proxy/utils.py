@@ -64,9 +64,15 @@ WS_PATH_TEST = WS_PATH + '_test'
 def ws_domains(dc: int, is_media: bool) -> List[str]:
     if dc == 203:
         dc = 2
-    if not is_media:
-        return [f'kws{dc}.web.telegram.org']
-    return [f'kws{dc}-1.web.telegram.org', f'kws{dc}.web.telegram.org']
+    # The -1 media endpoints on the shared edge complete the WS upgrade and
+    # the obfuscated handshake but never relay payload (DC2m and DC4m both
+    # stall); the regular kws endpoint relays media traffic as well. Keep -1
+    # only as a second candidate for networks where the regular endpoint
+    # cannot establish WS at all; a stall after the handshake is not retried.
+    domains = [f'kws{dc}.web.telegram.org']
+    if is_media:
+        domains.append(f'kws{dc}-1.web.telegram.org')
+    return domains
 
 
 def human_bytes(n: int) -> str:

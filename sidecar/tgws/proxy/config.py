@@ -66,14 +66,18 @@ class ProxyConfig:
     secret: str = field(default_factory=lambda: os.urandom(16).hex())
     dc_redirects: Dict[int, str] = field(
         default_factory=lambda: {2: '149.154.167.220', 4: '149.154.167.220'})
-    # Медиа идут отдельной картой: DC2 на общем edge ломает фото/видео.
+    # Медиа идут отдельной картой: sidecar использует обычные kws2/kws4,
+    # потому что -1-эндпоинты на общем edge зависают после рукопожатия.
     media_dc_redirects: Dict[int, str] = field(
-        default_factory=lambda: {4: '149.154.167.220'})
+        default_factory=lambda: {2: '149.154.167.220', 4: '149.154.167.220'})
     buffer_size: int = 256 * 1024
     pool_size: int = 4
     fallback_cfproxy: bool = True
     cfproxy_user_domains: List[str] = field(default_factory=list)
     cfproxy_worker_domains: List[str] = field(default_factory=list)
+    # CF-фронт доступен по HTTP/80 там, где 443 до Cloudflare режется.
+    # Это отдельный флаг: direct WS и health остаются на 443.
+    cfproxy_insecure: bool = True
     cfproxy_h2_media: bool = True
     disable_secure: bool = False
     fake_tls_domain: str = ''

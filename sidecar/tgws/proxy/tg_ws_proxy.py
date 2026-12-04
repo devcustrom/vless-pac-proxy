@@ -694,6 +694,12 @@ def _apply_managed_config(path: str, status_override: Optional[str] = None) -> d
         for key, value in raw_media_dc.items():
             dc = int(key)
             media_dc_redirects[dc] = _public_dc_ip(str(value))
+        # Старые конфиги содержали только media-DC4: media-DC2 не
+        # включали, потому что kws2-1 зависал. Теперь DC2 идёт через
+        # обычный kws2, поэтому добираем его из dcRedirects.
+        if (media_dc_redirects and 2 in dc_redirects
+                and 2 not in media_dc_redirects):
+            media_dc_redirects[2] = dc_redirects[2]
 
     order = [
         str(item) for item in (data.get("upstreamOrder") or ["direct"])
@@ -722,6 +728,7 @@ def _apply_managed_config(path: str, status_override: Optional[str] = None) -> d
         bool(data.get("cfproxyH2Media", False))
         and all(item == upstream.PATH_DIRECT for item in order)
     )
+    proxy_config.cfproxy_insecure = bool(data.get("cfproxyInsecure", True))
     proxy_config.disable_secure = bool(data.get("disableSecure", False))
     fake_tls = _normalize_domain_pool(
         coerce_domain_list(data.get("fakeTlsDomain"))

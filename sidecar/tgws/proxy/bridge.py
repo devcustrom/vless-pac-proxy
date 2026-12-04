@@ -18,6 +18,11 @@ from .cf_h2 import bridge_h2
 
 
 log = logging.getLogger('tg-mtproto-proxy')
+
+# CF-fallback должен успеть до VPN: пробуем несколько доменов, а не весь
+# список, иначе перебор мёртвых CF-доменов задерживает переключение.
+CF_FALLBACK_MAX_DOMAINS = 3
+CF_FALLBACK_TIMEOUT = 5.0
 _st_I_le = struct.Struct('<I')
 
 TCP_BACKOFF_INITIAL = 30.0
@@ -214,8 +219,9 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
 
             try:
                 ws = await RawWebSocket.connect(worker_domain, worker_domain,
-                                                timeout=10.0, path=path, 
-                                                secure=not proxy_config.disable_secure)
+                                                timeout=10.0, path=path,
+                                                secure=not (proxy_config.disable_secure
+                                                            or proxy_config.cfproxy_insecure))
                 break
             except Exception as exc:
                 cf_worker_pool.report_failure(worker_domain, exc)
@@ -246,11 +252,17 @@ async def _cfproxy_fallback(reader, writer, relay_init, label,
             label, dc, media_tag)
     connect_started = time.monotonic()
 
+    insecure = proxy_config.disable_secure or proxy_config.cfproxy_insecure
+    tried = 0
     for base_domain in balancer.get_domains_for_dc(dc):
+        if tried >= CF_FALLBACK_MAX_DOMAINS:
+            break
+        tried += 1
         domain = f'kws{dc}.{base_domain}'
         try:
-            ws = await RawWebSocket.connect(domain, domain, timeout=10.0, 
-                                            secure=not proxy_config.disable_secure)
+            ws = await RawWebSocket.connect(domain, domain,
+                                            timeout=CF_FALLBACK_TIMEOUT,
+                                            secure=not insecure)
             chosen_domain = base_domain
             break
         except Exception as exc:
@@ -258,6 +270,8 @@ async def _cfproxy_fallback(reader, writer, relay_init, label,
                         label, dc, media_tag, repr(exc))
 
     if ws is None:
+        log.info("[%s] DC%d%s CF proxy unavailable after %d domain(s)",
+                 label, dc, media_tag, tried)
         return False
 
     log.debug('[%s] WS CONNECT DC%d%s route=cf setup_ms=%.0f',

@@ -11,6 +11,11 @@
   - `proxy/tg_ws_proxy.py` — managed-config, status-файл, редактирование
     секрета в логах, отключение авто-загрузки CF-списка в managed-режиме;
   - `proxy/raw_websocket.py`, `proxy/bridge.py` — использование opener’а;
+  - `proxy/bridge.py` — CF-fallback до VPN: максимум 3 домена, HTTP/80,
+    таймаут 5 с на домен;
+  - `proxy/utils.py` — медиа-DC2/DC4 сначала через обычные `kws2`/`kws4`,
+    `-1`-эндпоинты только вторым кандидатом: на общем edge они зависают
+    после рукопожатия и не релеят данные;
   - `proxy/health.py` — фоновые проверки WS/TCP-доступности DC и сброс
     backoff пула при восстановлении маршрута.
 - Tray/GUI/i18n upstream не включены.

@@ -16,12 +16,15 @@ pub struct TelegramConfig {
     pub port: u16,
     pub secret: String,
     pub dc_redirects: BTreeMap<String, String>,
-    /// Отдельная карта для медиа: upstream рекомендует не направлять
-    /// медиа-DC2 на общий WS-edge, иначе фото/видео зависают.
+    /// Отдельная карта для медиа-DC: sidecar использует обычные kws2/kws4,
+    /// потому что -1-варианты зависают после рукопожатия.
     pub media_dc_redirects: BTreeMap<String, String>,
     pub buffer_size: u32,
     pub pool_size: u32,
     pub fallback_cfproxy: bool,
+    /// CF-фронт ходит по HTTP/80: 443 до Cloudflare в РФ часто режется.
+    /// На direct WS и health не влияет.
+    pub cfproxy_insecure: bool,
     pub cfproxy_user_domains: Vec<String>,
     pub cfproxy_worker_domains: Vec<String>,
     pub cfproxy_h2_media: bool,
@@ -155,10 +158,10 @@ impl TelegramConfig {
         let fake_tls_domain = fake.first().cloned().unwrap_or_default();
         let order = order_for(settings)?;
         let h2 = settings.telegram_h2 && order == ["direct"];
-        // Обычные соединения DC2/DC4 держим на WS-edge — иначе почти всё
-        // уходит в TCP fallback и Telegram теряет соединения. Для медиа
-        // upstream рекомендует только DC4: redirect DC2 ломает фото/видео
-        // на аккаунтах без Premium.
+        // Обычные и медиа-соединения DC2/DC4 держим на WS-edge — иначе почти
+        // всё уходит в TCP fallback и Telegram теряет соединения. Sidecar
+        // использует обычные kws2/kws4: их -1-варианты на общем edge
+        // зависают после рукопожатия и не передают медиа.
         let mut dc_redirects = BTreeMap::new();
         dc_redirects.insert("2".to_string(), "149.154.167.220".to_string());
         dc_redirects.insert("4".to_string(), "149.154.167.220".to_string());
@@ -166,7 +169,10 @@ impl TelegramConfig {
         // большинство соединений уходило в TCP fallback.
         dc_redirects.insert("203".to_string(), "149.154.167.220".to_string());
         let mut media_dc_redirects = BTreeMap::new();
+        media_dc_redirects.insert("2".to_string(), "149.154.167.220".to_string());
         media_dc_redirects.insert("4".to_string(), "149.154.167.220".to_string());
+        // CF-fallback включён всегда: sidecar пробует до трёх CF-доменов
+        // по HTTP/80, и только потом переходит на TCP/VPN.
         Ok(Self {
             host: "127.0.0.1".to_string(),
             port: settings.telegram_port,
@@ -175,7 +181,8 @@ impl TelegramConfig {
             media_dc_redirects,
             buffer_size: 256 * 1024,
             pool_size: 4,
-            fallback_cfproxy: !cfproxy.is_empty() || !cfworker.is_empty(),
+            fallback_cfproxy: true,
+            cfproxy_insecure: true,
             cfproxy_user_domains: cfproxy,
             cfproxy_worker_domains: cfworker,
             cfproxy_h2_media: h2,
@@ -257,12 +264,17 @@ mod tests {
             cfg.dc_redirects.get("203").map(String::as_str),
             Some("149.154.167.220")
         );
-        assert_eq!(cfg.media_dc_redirects.len(), 1);
+        assert_eq!(cfg.media_dc_redirects.len(), 2);
+        assert_eq!(
+            cfg.media_dc_redirects.get("2").map(String::as_str),
+            Some("149.154.167.220")
+        );
         assert_eq!(
             cfg.media_dc_redirects.get("4").map(String::as_str),
             Some("149.154.167.220")
         );
-        assert!(!cfg.media_dc_redirects.contains_key("2"));
+        assert!(cfg.fallback_cfproxy);
+        assert!(cfg.cfproxy_insecure);
     }
 
     #[test]
