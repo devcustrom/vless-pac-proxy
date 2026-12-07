@@ -326,6 +326,9 @@ fn hwid_headers(hwid: &str) -> HeaderMap {
 fn no_redirect_client(proxy_port: Option<u16>, hwid: &str) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .redirect(Policy::none())
+        // Некоторые панели отдают 307 на тот же URL и ставят cookie:
+        // без cookie-jar ручное следование редиректам уходит в цикл.
+        .cookie_store(true)
         .timeout(Duration::from_secs(30))
         .default_headers(hwid_headers(hwid))
         .user_agent(concat!("wireproxy-control/", env!("CARGO_PKG_VERSION")));
@@ -1143,5 +1146,49 @@ mod tests {
         assert!(headers.get("x-device-os").is_some());
         assert!(headers.get("x-ver-os").is_some());
         assert!(headers.get("x-device-model").is_some());
+    }
+
+    #[tokio::test]
+    async fn subscription_client_keeps_cookie_across_same_url_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let response = if attempt == 0 {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\n\
+                         Location: http://{addr}/\r\n\
+                         Set-Cookie: session=ok; Path=/; Max-Age=60\r\n\
+                         Content-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    )
+                } else {
+                    assert!(request.contains("cookie: session=ok"));
+                    let body = "vless://x";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let client = no_redirect_client(None, "test-hwid").unwrap();
+        let url = format!("http://{addr}/sub");
+        let first = client.get(&url).send().await.unwrap();
+        assert!(first.status().is_redirection());
+        let second = client.get(&url).send().await.unwrap();
+        assert_eq!(second.status(), reqwest::StatusCode::OK);
+        assert_eq!(second.text().await.unwrap(), "vless://x");
+        server.await.unwrap();
     }
 }
