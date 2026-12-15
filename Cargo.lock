@@ -4274,7 +4274,7 @@ dependencies = [
 
 [[package]]
 name = "wireproxy-control"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "axum",

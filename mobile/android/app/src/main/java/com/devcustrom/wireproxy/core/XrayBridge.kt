@@ -27,6 +27,7 @@ object XrayBridge {
         val error: String,
     )
 
+    private const val MAX_PING_BATCH = 5
     private var controller: DialerController? = null
 
     private fun invoke(method: String, payload: JSONObject = JSONObject()): Result {
@@ -69,6 +70,20 @@ object XrayBridge {
         url: String = "https://cp.cloudflare.com/",
         timeoutSeconds: Int = 8,
     ): List<PingResult> {
+        if (configs.isEmpty()) return emptyList()
+        // libXray rejects more than five configs per pingBatch call.
+        val results = ArrayList<PingResult>(configs.size)
+        configs.chunked(MAX_PING_BATCH).forEach { chunk ->
+            results += pingBatchChunk(chunk, url, timeoutSeconds)
+        }
+        return results
+    }
+
+    private fun pingBatchChunk(
+        configs: List<String>,
+        url: String,
+        timeoutSeconds: Int,
+    ): List<PingResult> {
         val entries = JSONArray()
         configs.forEach { config ->
             entries.put(JSONObject().put("xrayJson", config))
@@ -82,25 +97,36 @@ object XrayBridge {
             .put("apiVersion", 3)
             .put("method", "pingBatch")
             .put("payload", payload)
-        val response = JSONObject(LibXray.invoke(request.toString()))
-        if (!response.optBoolean("success", false)) {
-            throw IllegalStateException(
-                response.optString("error").ifBlank { "pingBatch не выполнился" },
-            )
+        val failure = { message: String ->
+            configs.map { PingResult(false, 10_000L, message) }
         }
-        val data = response.opt("data")
-        val items = when (data) {
-            is JSONArray -> data
-            is JSONObject -> data.optJSONArray("results") ?: JSONArray()
-            else -> JSONArray()
-        }
-        return (0 until items.length()).map { index ->
-            val item = items.optJSONObject(index) ?: JSONObject()
-            PingResult(
-                success = item.optBoolean("success", false),
-                delayMs = item.optLong("delay", 10_000L),
-                error = item.optString("error"),
-            )
+        return try {
+            val response = JSONObject(LibXray.invoke(request.toString()))
+            if (!response.optBoolean("success", false)) {
+                val message = response.optString("error").ifBlank { "pingBatch не выполнился" }
+                Log.e("XrayBridge", "pingBatch: $message")
+                return failure(message)
+            }
+            val data = response.opt("data")
+            val items = when (data) {
+                is JSONArray -> data
+                is JSONObject -> data.optJSONArray("results") ?: JSONArray()
+                else -> JSONArray()
+            }
+            if (items.length() != configs.size) {
+                return failure("pingBatch вернул ${items.length()} результатов на ${configs.size}")
+            }
+            (0 until items.length()).map { index ->
+                val item = items.optJSONObject(index) ?: JSONObject()
+                PingResult(
+                    success = item.optBoolean("success", false),
+                    delayMs = item.optLong("delay", 10_000L),
+                    error = item.optString("error"),
+                )
+            }
+        } catch (error: Throwable) {
+            Log.e("XrayBridge", "pingBatch failed", error)
+            failure(error.message ?: error.javaClass.simpleName)
         }
     }
 

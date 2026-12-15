@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import com.devcustrom.wireproxy.BuildConfig
 import com.devcustrom.wireproxy.core.AppSettings
 import com.devcustrom.wireproxy.core.ImportBus
+import com.devcustrom.wireproxy.core.Profile
 import com.devcustrom.wireproxy.core.ProfileStore
 import com.devcustrom.wireproxy.core.SubscriptionManager
 import com.devcustrom.wireproxy.core.SubscriptionStore
@@ -112,6 +113,7 @@ fun WireproxyApp(
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
     var mode by rememberSaveable { mutableStateOf(Mode.Vpn) }
+    var checking by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -217,16 +219,21 @@ fun WireproxyApp(
         }
     }
 
-    fun testProfiles() {
+    fun testProfiles(profiles: List<Profile> = ProfileStore.items.toList()) {
         if (tunnel.running) {
             toast("Сначала остановите VPN")
             return
         }
-        val snapshot = ProfileStore.items.toList()
+        if (checking) {
+            toast("Проверка уже идёт")
+            return
+        }
+        val snapshot = profiles.toList()
         if (snapshot.isEmpty()) {
             toast("Нет профилей для проверки")
             return
         }
+        checking = true
         scope.launch {
             try {
                 val configs = snapshot.map { profile ->
@@ -251,12 +258,18 @@ fun WireproxyApp(
                 bestId?.let { ProfileStore.select(it) }
                 val working = results.count { it.success }
                 if (bestId == null) {
-                    toast("Ни один профиль не ответил")
+                    val firstError = results.firstOrNull { !it.success }?.error.orEmpty()
+                    toast(
+                        "Ни один профиль не ответил" +
+                            if (firstError.isNotBlank()) ": $firstError" else "",
+                    )
                 } else {
                     toast("Лучший профиль выбран: $working из ${snapshot.size}, $bestMs мс")
                 }
             } catch (error: Throwable) {
                 toast(error.message ?: "Не удалось проверить профили")
+            } finally {
+                checking = false
             }
         }
     }
@@ -403,7 +416,11 @@ fun WireproxyApp(
                     onSubscription = ::importSubscription,
                     onRefreshSubscription = ::refreshSubscription,
                     onRemoveSubscription = ::removeSubscription,
-                    onTestAll = ::testProfiles,
+                    onTestAll = { testProfiles() },
+                    onTestSubscription = { id ->
+                        testProfiles(ProfileStore.items.filter { it.sourceId == id })
+                    },
+                    checking = checking,
                 )
                 Tab.Settings -> SettingsScreen(
                     dpiEnabled = AppSettings.dpiEnabled,
@@ -630,6 +647,8 @@ private fun ProfilesScreen(
     onRefreshSubscription: (Long) -> Unit,
     onRemoveSubscription: (Long) -> Unit,
     onTestAll: () -> Unit,
+    onTestSubscription: (Long) -> Unit,
+    checking: Boolean,
 ) {
     var link by rememberSaveable { mutableStateOf("") }
     var subscription by rememberSaveable { mutableStateOf("") }
@@ -679,93 +698,130 @@ private fun ProfilesScreen(
             }
             Button(
                 onClick = onTestAll,
-                enabled = ProfileStore.items.isNotEmpty(),
+                enabled = !checking && ProfileStore.items.isNotEmpty(),
             ) {
-                Text("Проверить все и выбрать лучший")
+                Text(if (checking) "Проверяю…" else "Проверить все и выбрать лучший")
             }
         }
     }
 
-    if (SubscriptionStore.items.isNotEmpty()) {
+    val subscriptions = SubscriptionStore.items
+    val profiles = ProfileStore.items
+    val sourceIds = subscriptions.map { it.id }.toSet()
+    val manualProfiles = profiles.filter { it.sourceId == null || it.sourceId !in sourceIds }
+    val nameCounts = subscriptions.groupingBy { it.name }.eachCount()
+
+    subscriptions.forEach { subscription ->
+        val subProfiles = profiles.filter { it.sourceId == subscription.id }
+        val title = if ((nameCounts[subscription.name] ?: 0) > 1) {
+            "${subscription.name} #${subscription.id}"
+        } else {
+            subscription.name
+        }
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
-                Text(
-                    "Подписки",
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-                SubscriptionStore.items.forEach { subscription ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(subscription.name, fontWeight = FontWeight.Medium)
-                            Text(
-                                subscription.lastError
-                                    ?: if (subscription.updatedAt > 0) {
-                                        "Обновлено: ${formatTime(subscription.updatedAt)}"
-                                    } else {
-                                        "Ещё не обновлялась"
-                                    },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (subscription.lastError != null) {
-                                    MaterialTheme.colorScheme.error
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "$title · ${subProfiles.size}",
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            subscription.lastError
+                                ?: if (subscription.updatedAt > 0) {
+                                    "Обновлено: ${formatTime(subscription.updatedAt)}"
                                 } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                    "Ещё не обновлялась"
                                 },
-                            )
-                        }
-                        androidx.compose.material3.TextButton(
-                            onClick = { onRefreshSubscription(subscription.id) },
-                        ) {
-                            Text("Обновить")
-                        }
-                        IconButton(onClick = { onRemoveSubscription(subscription.id) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Удалить подписку")
-                        }
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (subscription.lastError != null) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
                     }
+                    IconButton(onClick = { onRemoveSubscription(subscription.id) }) {
+                        Icon(Icons.Default.Delete, contentDescription = "Удалить подписку")
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = { onRefreshSubscription(subscription.id) },
+                    ) {
+                        Text("Обновить")
+                    }
+                    TextButton(
+                        onClick = { onTestSubscription(subscription.id) },
+                        enabled = !checking && subProfiles.isNotEmpty(),
+                    ) {
+                        Text(if (checking) "Проверяю…" else "Проверить")
+                    }
+                }
+                if (subProfiles.isEmpty()) {
+                    Text(
+                        "Профилей нет — нажмите «Обновить»",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                } else {
+                    subProfiles.forEach { profile -> ProfileRow(profile) }
                 }
             }
         }
     }
 
-    if (ProfileStore.items.isEmpty()) {
+    if (manualProfiles.isNotEmpty()) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp)) {
+                Text(
+                    "Ручные профили · ${manualProfiles.size}",
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+                manualProfiles.forEach { profile -> ProfileRow(profile) }
+            }
+        }
+    }
+
+    if (profiles.isEmpty()) {
         Text(
             "Профилей пока нет",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-    } else {
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp)) {
-                ProfileStore.items.forEach { profile ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(
-                            selected = ProfileStore.activeId == profile.id,
-                            onClick = { ProfileStore.select(profile.id) },
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text(profile.name, fontWeight = FontWeight.Medium)
-                            Text(
-                                profile.latencyMs?.let { "$it мс" } ?: "Не проверен",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        IconButton(onClick = { ProfileStore.remove(profile.id) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Удалить профиль")
-                        }
-                    }
-                }
-            }
+    }
+}
+
+@Composable
+private fun ProfileRow(profile: Profile) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(
+            selected = ProfileStore.activeId == profile.id,
+            onClick = { ProfileStore.select(profile.id) },
+        )
+        Column(Modifier.weight(1f)) {
+            Text(profile.name, fontWeight = FontWeight.Medium)
+            Text(
+                profile.latencyMs?.let { "$it мс" } ?: "Не проверен",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        IconButton(onClick = { ProfileStore.remove(profile.id) }) {
+            Icon(Icons.Default.Delete, contentDescription = "Удалить профиль")
         }
     }
 }
