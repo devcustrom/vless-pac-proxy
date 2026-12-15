@@ -1,6 +1,7 @@
 package com.devcustrom.wireproxy.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +23,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Security
@@ -36,6 +39,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -64,6 +68,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.devcustrom.wireproxy.BuildConfig
 import com.devcustrom.wireproxy.core.AppSettings
@@ -98,11 +103,6 @@ private enum class Tab(val label: String, val icon: ImageVector) {
     Settings("Настройки", Icons.Default.Settings),
 }
 
-private enum class Mode(val label: String) {
-    Vpn("VPN"),
-    Telegram("Telegram"),
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WireproxyApp(
@@ -112,15 +112,16 @@ fun WireproxyApp(
     onUpdatesOpened: () -> Unit = {},
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
-    var mode by rememberSaveable { mutableStateOf(Mode.Vpn) }
     var checking by remember { mutableStateOf(false) }
+    var checkDone by remember { mutableStateOf(0) }
+    var checkTotal by remember { mutableStateOf(0) }
+    var importingPreset by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val tunnel by TunnelState.status.collectAsState()
     val telegram by TelegramState.status.collectAsState()
-    val activeRunning = if (mode == Mode.Vpn) tunnel.running else telegram.running
 
     LaunchedEffect(openUpdates) {
         if (openUpdates) {
@@ -201,6 +202,27 @@ fun WireproxyApp(
         }
     }
 
+    fun importPreset(group: String) {
+        if (importingPreset) return
+        importingPreset = true
+        val label = if (group == "black") "BLACK" else "WHITE"
+        scope.launch {
+            try {
+                val result = SubscriptionManager.importPreset(context, group)
+                when {
+                    result.error != null && result.added > 0 ->
+                        toast("$label: добавлено ${result.added}, ошибка: ${result.error}")
+                    result.error != null -> toast("$label: ${result.error}")
+                    else -> toast("$label: добавлено профилей ${result.added}")
+                }
+            } catch (error: Throwable) {
+                toast(error.message ?: "Не удалось загрузить набор $label")
+            } finally {
+                importingPreset = false
+            }
+        }
+    }
+
     fun refreshSubscription(id: Long) {
         scope.launch {
             val result = SubscriptionManager.refresh(context, id)
@@ -233,6 +255,8 @@ fun WireproxyApp(
             toast("Нет профилей для проверки")
             return
         }
+        checkDone = 0
+        checkTotal = snapshot.size
         checking = true
         scope.launch {
             try {
@@ -242,7 +266,12 @@ fun WireproxyApp(
                         .toString()
                 }
                 val results = withContext(Dispatchers.IO) {
-                    XrayBridge.pingBatch(configs)
+                    XrayBridge.pingBatch(configs) { done, total ->
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            checkDone = done
+                            checkTotal = total
+                        }
+                    }
                 }
                 var bestId: Long? = null
                 var bestMs = Long.MAX_VALUE
@@ -270,30 +299,38 @@ fun WireproxyApp(
                 toast(error.message ?: "Не удалось проверить профили")
             } finally {
                 checking = false
+                checkDone = 0
+                checkTotal = 0
             }
         }
     }
 
-    fun toggleTunnel() {
-        if (mode == Mode.Telegram) {
-            if (telegram.running) {
-                TelegramProxyService.stop(context)
-                toast("Останавливаю Telegram-прокси…")
-            } else {
-                runCatching { TelegramProxyService.start(context, AppSettings.dpiEnabled) }
-                    .onSuccess {
-                        toast(
-                            if (AppSettings.dpiEnabled) {
-                                "Запускаю прокси с обходом DPI…"
-                            } else {
-                                "Запускаю Telegram-прокси…"
-                            },
-                        )
-                    }
-                    .onFailure { toast(it.message ?: "Не удалось запустить прокси") }
-            }
-            return
+    fun toggleTelegram() {
+        if (telegram.running) {
+            TelegramProxyService.stop(context)
+            toast("Останавливаю Telegram-прокси…")
+        } else {
+            runCatching { TelegramProxyService.start(context, AppSettings.dpiEnabled) }
+                .onSuccess {
+                    toast(
+                        if (AppSettings.dpiEnabled) {
+                            "Запускаю прокси с обходом DPI…"
+                        } else {
+                            "Запускаю Telegram-прокси…"
+                        },
+                    )
+                }
+                .onFailure { toast(it.message ?: "Не удалось запустить прокси") }
         }
+    }
+
+    fun buildVpnConfig(profile: Profile): String = VpnConfigBuilder.build(
+        outbounds = JSONArray(profile.outboundsJson),
+        dpi = AppSettings.dpiEnabled,
+        directDomains = AppSettings.directDomainList(),
+    )
+
+    fun toggleVpn() {
         if (tunnel.running) {
             WireproxyVpnService.stop(context)
             return
@@ -310,17 +347,89 @@ fun WireproxyApp(
             return
         }
         runCatching {
-            val outbounds = JSONArray(profile.outboundsJson)
-            val config = VpnConfigBuilder.build(
-                outbounds = outbounds,
-                dpi = AppSettings.dpiEnabled,
-                directDomains = AppSettings.directDomainList(),
-            )
-            WireproxyVpnService.start(context, config)
+            WireproxyVpnService.start(context, buildVpnConfig(profile))
         }.onSuccess {
             toast("Подключаю ${profile.name}…")
         }.onFailure {
             toast(it.message ?: "Не удалось запустить VPN")
+        }
+    }
+
+    fun restartTelegramForDpi() {
+        if (!telegram.running) return
+        TelegramProxyService.stop(context)
+        scope.launch {
+            kotlinx.coroutines.delay(700)
+            runCatching { TelegramProxyService.start(context, AppSettings.dpiEnabled) }
+                .onSuccess { toast("Telegram-прокси перезапущен с новыми настройками DPI") }
+                .onFailure { toast(it.message ?: "Не удалось перезапустить Telegram-прокси") }
+        }
+    }
+
+    fun setDpi(enabled: Boolean) {
+        AppSettings.updateDpi(enabled)
+        if (tunnel.running) {
+            toast("VPN: переподключите VPN, чтобы применить обход DPI")
+        }
+        restartTelegramForDpi()
+    }
+
+    fun setDpiMode(mode: String) {
+        AppSettings.updateDpiMode(mode)
+        restartTelegramForDpi()
+    }
+
+    fun addYoutubeDpiPreset() {
+        val preset = listOf(
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+            "googlevideo.com",
+            "ytimg.com",
+            "ggpht.com",
+            "youtubei.googleapis.com",
+            "youtube.googleapis.com",
+        )
+        val existing = AppSettings.directDomainList().toMutableList()
+        val known = existing.map { it.lowercase() }.toMutableSet()
+        var added = 0
+        for (domain in preset) {
+            if (known.add(domain)) {
+                existing += domain
+                added += 1
+            }
+        }
+        AppSettings.updateDirectDomains(existing.joinToString("\n"))
+        val dpiWas = AppSettings.dpiEnabled
+        if (!dpiWas) {
+            AppSettings.updateDpi(true)
+            if (telegram.running) restartTelegramForDpi()
+        }
+        if (tunnel.running) {
+            val profile = ProfileStore.active
+            if (profile == null) {
+                toast("Домены YouTube добавлены, но активный профиль не выбран")
+                return
+            }
+            WireproxyVpnService.stop(context)
+            scope.launch {
+                kotlinx.coroutines.delay(1200)
+                runCatching { WireproxyVpnService.start(context, buildVpnConfig(profile)) }
+                    .onSuccess { toast("YouTube через DPI: VPN перезапущен") }
+                    .onFailure {
+                        toast(
+                            "Домены добавлены, но VPN не перезапустился: ${it.message}. " +
+                                "Переподключите VPN вручную",
+                        )
+                    }
+            }
+            toast(
+                if (added > 0) "Добавлено доменов YouTube: $added, перезапускаю VPN…"
+                else "Домены YouTube уже в списке, перезапускаю VPN…",
+            )
+        } else {
+            val dpiNote = if (dpiWas) "" else ", обход DPI включён"
+            toast("YouTube через DPI: добавлено $added доменов$dpiNote")
         }
     }
 
@@ -395,19 +504,18 @@ fun WireproxyApp(
         ) {
             when (tab) {
                 Tab.Home -> HomeScreen(
-                    mode = mode,
-                    onMode = { mode = it },
                     dpiEnabled = AppSettings.dpiEnabled,
-                    onDpi = AppSettings::updateDpi,
+                    onDpi = ::setDpi,
                     vpnPermissionGranted = vpnPermissionGranted,
                     tunnel = tunnel,
                     telegram = telegram,
-                    activeRunning = activeRunning,
                     profileName = ProfileStore.active?.name,
                     onCheckXray = {
                         scope.launch { snackbar.showSnackbar("Xray: ${XrayBridge.version()}") }
                     },
-                    onConnect = ::toggleTunnel,
+                    onToggleVpn = ::toggleVpn,
+                    onToggleTelegram = ::toggleTelegram,
+                    onYoutubeDpi = ::addYoutubeDpiPreset,
                     onOpenTelegram = { openTelegram(telegram.link) },
                     onCopyTelegramLink = { copyTelegramLink(telegram.link) },
                 )
@@ -420,11 +528,17 @@ fun WireproxyApp(
                     onTestSubscription = { id ->
                         testProfiles(ProfileStore.items.filter { it.sourceId == id })
                     },
+                    onImportPreset = ::importPreset,
+                    importingPreset = importingPreset,
                     checking = checking,
+                    checkDone = checkDone,
+                    checkTotal = checkTotal,
                 )
                 Tab.Settings -> SettingsScreen(
                     dpiEnabled = AppSettings.dpiEnabled,
-                    onDpi = AppSettings::updateDpi,
+                    onDpi = ::setDpi,
+                    onDpiMode = ::setDpiMode,
+                    onYoutubeDpi = ::addYoutubeDpiPreset,
                 )
             }
         }
@@ -433,17 +547,16 @@ fun WireproxyApp(
 
 @Composable
 private fun HomeScreen(
-    mode: Mode,
-    onMode: (Mode) -> Unit,
     dpiEnabled: Boolean,
     onDpi: (Boolean) -> Unit,
     vpnPermissionGranted: Boolean,
     tunnel: TunnelStatus,
     telegram: TelegramStatus,
-    activeRunning: Boolean,
     profileName: String?,
     onCheckXray: () -> Unit,
-    onConnect: () -> Unit,
+    onToggleVpn: () -> Unit,
+    onToggleTelegram: () -> Unit,
+    onYoutubeDpi: () -> Unit,
     onOpenTelegram: () -> Unit,
     onCopyTelegramLink: () -> Unit,
 ) {
@@ -455,152 +568,175 @@ private fun HomeScreen(
         ),
     ) {
         Column(
-            modifier = Modifier.padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(82.dp)
-                    .background(
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                        RoundedCornerShape(50),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     Icons.Default.Security,
                     contentDescription = null,
-                    modifier = Modifier.size(40.dp),
+                    modifier = Modifier.size(30.dp),
                     tint = MaterialTheme.colorScheme.primary,
                 )
-            }
-            Spacer(Modifier.height(16.dp))
-            Text(
-                when {
-                    !activeRunning -> "Подключение выключено"
-                    mode == Mode.Vpn -> "VPN включён"
-                    else -> "Telegram-прокси включён"
-                },
-                style = MaterialTheme.typography.headlineSmall,
-            )
-            Text(
-                when {
-                    activeRunning && mode == Mode.Vpn -> tunnel.message
-                    activeRunning -> telegram.message
-                    mode == Mode.Vpn -> "Весь трафик телефона пойдёт через VPN"
-                    else -> "Telegram пойдёт через локальный MTProto/WSS-прокси"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(20.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Mode.entries.forEach { item ->
-                    FilterChip(
-                        selected = mode == item,
-                        onClick = { onMode(item) },
-                        label = { Text(item.label) },
-                        leadingIcon = {
-                            Icon(
-                                if (item == Mode.Vpn) Icons.Default.SwapHoriz else Icons.Default.Bolt,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                    )
-                }
-            }
-            Spacer(Modifier.height(18.dp))
-            Button(
-                onClick = onConnect,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(60.dp),
-                shape = RoundedCornerShape(18.dp),
-            ) {
-                Icon(Icons.Default.PowerSettingsNew, contentDescription = null)
                 Spacer(Modifier.size(10.dp))
-                Text(
-                    if (activeRunning) "Отключить" else "Подключить",
-                    style = MaterialTheme.typography.titleMedium,
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            Text(
-                when {
-                    activeRunning && mode == Mode.Telegram -> telegram.message
-                    activeRunning -> profileName ?: tunnel.message
-                    tunnel.message.isNotBlank() && tunnel.message != "VPN выключен" &&
-                        mode == Mode.Vpn -> tunnel.message
-                    telegram.message.isNotBlank() && telegram.message != "Telegram-прокси выключен" &&
-                        mode == Mode.Telegram -> telegram.message
-                    mode == Mode.Vpn && !vpnPermissionGranted ->
-                        "Сначала Android попросит разрешение VPN"
-                    mode == Mode.Telegram -> "Telegram подключится к локальному прокси"
-                    profileName != null -> "Профиль: $profileName"
-                    else -> "Профиль ещё не выбран"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Default.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
-            Spacer(Modifier.size(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text("Обход DPI", fontWeight = FontWeight.Medium)
-                Text(
-                    "TLS fragment в VPN · ByeDPI в Telegram",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(checked = dpiEnabled, onCheckedChange = onDpi)
-        }
-    }
-
-    if (mode == Mode.Telegram) {
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Локальный прокси", fontWeight = FontWeight.Medium)
-                Text(
-                    if (telegram.running) {
-                        "127.0.0.1:1443 · клиентов: ${telegram.clients} · " +
-                            "${formatBytes(telegram.bytesUp)} ↑ / ${formatBytes(telegram.bytesDown)} ↓"
-                    } else {
-                        "Запустите прокси и откройте ссылку в Telegram"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onOpenTelegram, enabled = telegram.running) {
-                        Text("Открыть в Telegram")
-                    }
-                    Button(
-                        onClick = onCopyTelegramLink,
-                        enabled = telegram.running,
-                        colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
-                    ) {
-                        Text("Скопировать ссылку")
-                    }
-                }
-                if (telegram.running) {
+                Column(Modifier.weight(1f)) {
                     Text(
-                        "Секрет: ${telegram.link.substringAfter("secret=", "").take(6)}… " +
-                            "(хранится в Android Keystore)",
+                        if (tunnel.running) "VPN включён" else "VPN выключен",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    Text(
+                        if (tunnel.running) tunnel.message
+                        else "Весь трафик телефона пойдёт через выбранный профиль",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+            Text(
+                profileName?.let { "Профиль: $it" } ?: "Профиль ещё не выбран",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (!tunnel.running && !vpnPermissionGranted) {
+                Text(
+                    "Android попросит разрешение VPN при первом включении",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Button(
+                onClick = onToggleVpn,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Icon(Icons.Default.PowerSettingsNew, contentDescription = null)
+                Spacer(Modifier.size(10.dp))
+                Text(
+                    if (tunnel.running) "Отключить VPN" else "Подключить VPN",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Default.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
+                Spacer(Modifier.size(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Обход DPI", fontWeight = FontWeight.Medium)
+                    val directCount = AppSettings.directDomainList().size
+                    Text(
+                        when {
+                            !dpiEnabled -> "Выключен"
+                            directCount > 0 ->
+                                "VPN: TLS-фрагмент для $directCount доменов напрямую · Telegram: ByeDPI"
+                            else ->
+                                "VPN: добавьте «Домены напрямую» · Telegram: ByeDPI"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = dpiEnabled, onCheckedChange = onDpi)
+            }
+            Button(
+                onClick = onYoutubeDpi,
+                modifier = Modifier.fillMaxWidth(),
+                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
+            ) {
+                Text("YouTube через DPI")
+            }
+        }
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Bolt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.size(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Telegram-прокси", fontWeight = FontWeight.Medium)
+                    Text(
+                        if (telegram.running) "Запущен" else "Выключен",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (telegram.running) {
+                val port = if (telegram.port > 0) telegram.port else 1443
+                Text(
+                    "127.0.0.1:$port · клиентов: ${telegram.clients} · " +
+                        "${formatBytes(telegram.bytesUp)} ↑ / ${formatBytes(telegram.bytesDown)} ↓",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (telegram.message.isNotBlank()) {
+                    Text(
+                        telegram.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else if (telegram.message.isNotBlank() &&
+                telegram.message != "Telegram-прокси выключен"
+            ) {
+                Text(
+                    telegram.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Text(
+                "Можно включать вместе с VPN: сначала напрямую, при неудаче — через VPN.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = onToggleTelegram,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Icon(Icons.Default.PowerSettingsNew, contentDescription = null)
+                Spacer(Modifier.size(10.dp))
+                Text(
+                    if (telegram.running) "Остановить Telegram-прокси" else "Запустить Telegram-прокси",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+            if (telegram.running) {
+                Button(
+                    onClick = onOpenTelegram,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Открыть в Telegram")
+                }
+                Button(
+                    onClick = onCopyTelegramLink,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
+                ) {
+                    Text("Скопировать ссылку")
+                }
+                Text(
+                    "Секрет: ${telegram.link.substringAfter("secret=", "").take(6)}… " +
+                        "(хранится в Android Keystore)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
@@ -648,7 +784,11 @@ private fun ProfilesScreen(
     onRemoveSubscription: (Long) -> Unit,
     onTestAll: () -> Unit,
     onTestSubscription: (Long) -> Unit,
+    onImportPreset: (String) -> Unit,
+    importingPreset: Boolean,
     checking: Boolean,
+    checkDone: Int,
+    checkTotal: Int,
 ) {
     var link by rememberSaveable { mutableStateOf("") }
     var subscription by rememberSaveable { mutableStateOf("") }
@@ -693,14 +833,52 @@ private fun ProfilesScreen(
                     subscription = ""
                 },
                 enabled = subscription.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Добавить подписку")
+            }
+            Text(
+                "Готовые наборы igareck/vpn-configs-for-russia",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = { onImportPreset("black") },
+                enabled = !importingPreset,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (importingPreset) "Загружаю наборы…" else "Добавить BLACK")
+            }
+            Button(
+                onClick = { onImportPreset("white") },
+                enabled = !importingPreset,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Добавить WHITE (CIDR/SNI)")
             }
             Button(
                 onClick = onTestAll,
                 enabled = !checking && ProfileStore.items.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(if (checking) "Проверяю…" else "Проверить все и выбрать лучший")
+                Text(
+                    if (checking) {
+                        if (checkTotal > 0) "Проверяю… $checkDone из $checkTotal" else "Проверяю…"
+                    } else {
+                        "Проверить все и выбрать лучший"
+                    },
+                )
+            }
+            if (checking && checkTotal > 0) {
+                LinearProgressIndicator(
+                    progress = { checkDone.toFloat() / checkTotal.toFloat() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Проверено $checkDone из $checkTotal",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
@@ -710,43 +888,71 @@ private fun ProfilesScreen(
     val sourceIds = subscriptions.map { it.id }.toSet()
     val manualProfiles = profiles.filter { it.sourceId == null || it.sourceId !in sourceIds }
     val nameCounts = subscriptions.groupingBy { it.name }.eachCount()
+    val previewLimit = 8
 
     subscriptions.forEach { subscription ->
         val subProfiles = profiles.filter { it.sourceId == subscription.id }
+        val active = subProfiles.firstOrNull { it.id == ProfileStore.activeId }
         val title = if ((nameCounts[subscription.name] ?: 0) > 1) {
             "${subscription.name} #${subscription.id}"
         } else {
             subscription.name
         }
+        var expanded by rememberSaveable("expanded-${subscription.id}") {
+            mutableStateOf(false)
+        }
+        var showAll by rememberSaveable("all-${subscription.id}") {
+            mutableStateOf(false)
+        }
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            "$title · ${subProfiles.size}",
+                            title,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            subscription.lastError
-                                ?: if (subscription.updatedAt > 0) {
-                                    "Обновлено: ${formatTime(subscription.updatedAt)}"
-                                } else {
-                                    "Ещё не обновлялась"
-                                },
+                            "${subProfiles.size} профилей · " + (
+                                subscription.lastError
+                                    ?: if (subscription.updatedAt > 0) {
+                                        "обновлено ${formatTime(subscription.updatedAt)}"
+                                    } else {
+                                        "ещё не обновлялась"
+                                    }
+                                ),
                             style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = if (subscription.lastError != null) {
                                 MaterialTheme.colorScheme.error
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
                         )
+                        active?.let { profile ->
+                            Text(
+                                "Выбран: ${profile.name} · " +
+                                    (profile.latencyMs?.let { "$it мс" } ?: "не проверен"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    IconButton(onClick = { onRemoveSubscription(subscription.id) }) {
-                        Icon(Icons.Default.Delete, contentDescription = "Удалить подписку")
-                    }
+                    Icon(
+                        if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -761,7 +967,21 @@ private fun ProfilesScreen(
                         onClick = { onTestSubscription(subscription.id) },
                         enabled = !checking && subProfiles.isNotEmpty(),
                     ) {
-                        Text(if (checking) "Проверяю…" else "Проверить")
+                        Text(
+                            if (checking) {
+                                if (checkTotal > 0) {
+                                    "Проверяю… $checkDone/$checkTotal"
+                                } else {
+                                    "Проверяю…"
+                                }
+                            } else {
+                                "Проверить"
+                            },
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    IconButton(onClick = { onRemoveSubscription(subscription.id) }) {
+                        Icon(Icons.Default.Delete, contentDescription = "Удалить подписку")
                     }
                 }
                 if (subProfiles.isEmpty()) {
@@ -771,22 +991,82 @@ private fun ProfilesScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
-                } else {
-                    subProfiles.forEach { profile -> ProfileRow(profile) }
+                } else if (expanded) {
+                    val shown = if (showAll) subProfiles else subProfiles.take(previewLimit)
+                    shown.forEach { profile -> ProfileRow(profile) }
+                    if (subProfiles.size > previewLimit) {
+                        TextButton(
+                            onClick = { showAll = !showAll },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (showAll) {
+                                    "Свернуть список"
+                                } else {
+                                    "Показать ещё ${subProfiles.size - previewLimit}"
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 
     if (manualProfiles.isNotEmpty()) {
+        val manualActive = manualProfiles.firstOrNull { it.id == ProfileStore.activeId }
+        var manualExpanded by rememberSaveable("manual-expanded") { mutableStateOf(true) }
+        var manualShowAll by rememberSaveable("manual-all") { mutableStateOf(false) }
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
-                Text(
-                    "Ручные профили · ${manualProfiles.size}",
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-                manualProfiles.forEach { profile -> ProfileRow(profile) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { manualExpanded = !manualExpanded }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Ручные профили", fontWeight = FontWeight.Medium)
+                        Text(
+                            "${manualProfiles.size} профилей",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        manualActive?.let { profile ->
+                            Text(
+                                "Выбран: ${profile.name} · " +
+                                    (profile.latencyMs?.let { "$it мс" } ?: "не проверен"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Icon(
+                        if (manualExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (manualExpanded) "Свернуть" else "Развернуть",
+                    )
+                }
+                if (manualExpanded) {
+                    val shown = if (manualShowAll) manualProfiles else manualProfiles.take(previewLimit)
+                    shown.forEach { profile -> ProfileRow(profile) }
+                    if (manualProfiles.size > previewLimit) {
+                        TextButton(
+                            onClick = { manualShowAll = !manualShowAll },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (manualShowAll) {
+                                    "Свернуть список"
+                                } else {
+                                    "Показать ещё ${manualProfiles.size - previewLimit}"
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -802,24 +1082,44 @@ private fun ProfilesScreen(
 
 @Composable
 private fun ProfileRow(profile: Profile) {
+    val latency = profile.latencyMs
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(vertical = 1.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RadioButton(
             selected = ProfileStore.activeId == profile.id,
             onClick = { ProfileStore.select(profile.id) },
         )
-        Column(Modifier.weight(1f)) {
-            Text(profile.name, fontWeight = FontWeight.Medium)
-            Text(
-                profile.latencyMs?.let { "$it мс" } ?: "Не проверен",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        Text(
+            profile.name,
+            modifier = Modifier.weight(1f),
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.size(6.dp))
+        Text(
+            latency?.let { "$it мс" } ?: "—",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (latency != null) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier
+                .background(
+                    if (latency != null) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    RoundedCornerShape(6.dp),
+                )
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        )
         IconButton(onClick = { ProfileStore.remove(profile.id) }) {
             Icon(Icons.Default.Delete, contentDescription = "Удалить профиль")
         }
@@ -827,11 +1127,15 @@ private fun ProfileRow(profile: Profile) {
 }
 
 @Composable
-private fun SettingsScreen(dpiEnabled: Boolean, onDpi: (Boolean) -> Unit) {
+private fun SettingsScreen(
+    dpiEnabled: Boolean,
+    onDpi: (Boolean) -> Unit,
+    onDpiMode: (String) -> Unit,
+    onYoutubeDpi: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val update by UpdateManager.state.collectAsState()
-    var directDomains by remember { mutableStateOf(AppSettings.directDomains) }
     var showApps by remember { mutableStateOf(false) }
     fun toast(text: String) {
         android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_LONG).show()
@@ -871,10 +1175,14 @@ private fun SettingsScreen(dpiEnabled: Boolean, onDpi: (Boolean) -> Unit) {
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Button(
                     onClick = { scope.launch { UpdateManager.check(context) } },
                     enabled = !update.checking && !update.downloading,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(if (update.checking) "Проверяю…" else "Проверить обновления")
                 }
@@ -891,6 +1199,7 @@ private fun SettingsScreen(dpiEnabled: Boolean, onDpi: (Boolean) -> Unit) {
                             }
                         },
                         enabled = !update.checking && !update.downloading,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
                             if (update.downloading) {
@@ -911,12 +1220,20 @@ private fun SettingsScreen(dpiEnabled: Boolean, onDpi: (Boolean) -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text("Обход DPI")
                     Text(
-                        "TLS fragment в VPN; ByeDPI в Telegram-режиме",
+                        "В VPN — TLS-фрагментация доменов напрямую; в Telegram — ByeDPI для TCP-fallback",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Switch(checked = dpiEnabled, onCheckedChange = onDpi)
+            }
+            if (dpiEnabled && AppSettings.directDomainList().isEmpty()) {
+                Text(
+                    "В VPN обход DPI применяется только к «Доменам напрямую». Список пуст — " +
+                        "в VPN тумблер пока ни на что не влияет; в Telegram он включает ByeDPI.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
             Text("Стратегия ByeDPI", fontWeight = FontWeight.Medium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -927,7 +1244,7 @@ private fun SettingsScreen(dpiEnabled: Boolean, onDpi: (Boolean) -> Unit) {
                 ).forEach { (id, label) ->
                     FilterChip(
                         selected = AppSettings.dpiMode == id,
-                        onClick = { AppSettings.updateDpiMode(id) },
+                        onClick = { onDpiMode(id) },
                         enabled = dpiEnabled,
                         label = { Text(label) },
                     )
@@ -935,11 +1252,8 @@ private fun SettingsScreen(dpiEnabled: Boolean, onDpi: (Boolean) -> Unit) {
             }
             Text("Домены напрямую", fontWeight = FontWeight.Medium)
             OutlinedTextField(
-                value = directDomains,
-                onValueChange = {
-                    directDomains = it
-                    AppSettings.updateDirectDomains(it)
-                },
+                value = AppSettings.directDomains,
+                onValueChange = { AppSettings.updateDirectDomains(it) },
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("example.com\nanother.org") },
                 minLines = 3,
@@ -947,10 +1261,18 @@ private fun SettingsScreen(dpiEnabled: Boolean, onDpi: (Boolean) -> Unit) {
             )
             Text(
                 "Сайты из списка пойдут мимо VPN-профиля. При включённом обходе DPI " +
-                    "Xray фрагментирует их TLS-рукопожатие.",
+                    "Xray фрагментирует их TLS-рукопожатие, а UDP/443 (QUIC) блокируется, " +
+                    "чтобы браузер перешёл на TCP.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Button(
+                onClick = onYoutubeDpi,
+                modifier = Modifier.fillMaxWidth(),
+                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
+            ) {
+                Text("YouTube через DPI")
+            }
             Button(
                 onClick = { showApps = true },
                 colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),

@@ -69,12 +69,14 @@ object XrayBridge {
         configs: List<String>,
         url: String = "https://cp.cloudflare.com/",
         timeoutSeconds: Int = 8,
+        onProgress: ((checked: Int, total: Int) -> Unit)? = null,
     ): List<PingResult> {
         if (configs.isEmpty()) return emptyList()
         // libXray rejects more than five configs per pingBatch call.
         val results = ArrayList<PingResult>(configs.size)
         configs.chunked(MAX_PING_BATCH).forEach { chunk ->
             results += pingBatchChunk(chunk, url, timeoutSeconds)
+            onProgress?.invoke(results.size, configs.size)
         }
         return results
     }

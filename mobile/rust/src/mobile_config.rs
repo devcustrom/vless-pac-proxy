@@ -48,20 +48,27 @@ fn fragment_settings() -> Value {
     json!({
         "packets": "tlshello",
         "length": "100-200",
-        "interval": "10-20"
+        "delay": "10-20"
     })
 }
 
 fn direct_outbound(dpi: bool) -> Value {
-    let mut settings = json!({ "domainStrategy": "UseIP" });
-    if dpi {
-        settings["fragment"] = fragment_settings();
-    }
-    json!({
+    let mut direct = json!({
         "tag": "direct",
         "protocol": "freedom",
-        "settings": settings
-    })
+        "settings": { "domainStrategy": "UseIP" }
+    });
+    if dpi {
+        direct["streamSettings"] = json!({
+            "finalmask": {
+                "tcp": [{
+                    "type": "fragment",
+                    "settings": fragment_settings()
+                }]
+            }
+        });
+    }
+    direct
 }
 
 fn byedpi_outbound(port: u16) -> Value {

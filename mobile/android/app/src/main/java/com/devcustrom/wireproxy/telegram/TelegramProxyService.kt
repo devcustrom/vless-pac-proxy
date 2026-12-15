@@ -60,47 +60,69 @@ class TelegramProxyService : Service() {
             AppSettings.init(this@TelegramProxyService)
             val useDpi = dpiRequested &&
                 ByeDpi.start(this@TelegramProxyService, AppSettings.dpiMode)
-            if (dpiRequested && !useDpi) {
-                TelegramState.error("ByeDPI не запустился: ${ByeDpi.lastError ?: "неизвестно"}")
+            val dpiError = if (dpiRequested && !useDpi) {
+                ByeDpi.lastError ?: "неизвестно"
+            } else {
+                ""
             }
-            val link = TelegramSettings.link(PORT)
-            val instance = TelegramProxyServer(
-                secret = TelegramSettings.secret(),
-                port = PORT,
-                byedpiPort = if (useDpi) ByeDpi.PORT else null,
-            ) { clients, up, down, route ->
-                val message = if (route.isBlank()) {
-                    "Жду подключения Telegram"
-                } else {
-                    "Подключено: $route"
+            var linkRef = ""
+            var portRef = 0
+            var instance: TelegramProxyServer? = null
+            for (candidate in PORT until PORT + MAX_PORT_ATTEMPTS) {
+                linkRef = TelegramSettings.link(candidate)
+                portRef = candidate
+                val candidateServer = TelegramProxyServer(
+                    secret = TelegramSettings.secret(),
+                    port = candidate,
+                    byedpiPort = if (useDpi) ByeDpi.PORT else null,
+                ) { clients, up, down, route ->
+                    val message = if (route.isBlank()) {
+                        "Жду подключения Telegram"
+                    } else {
+                        "Подключено: $route"
+                    }
+                    TelegramState.running(
+                        message = message,
+                        link = linkRef,
+                        port = portRef,
+                        clients = clients,
+                        bytesUp = up,
+                        bytesDown = down,
+                        route = route,
+                    )
                 }
-                TelegramState.running(
-                    message = message,
-                    link = link,
-                    clients = clients,
-                    bytesUp = up,
-                    bytesDown = down,
-                    route = route,
-                )
+                if (candidateServer.start()) {
+                    instance = candidateServer
+                    break
+                }
             }
-            if (!instance.start()) {
-                TelegramState.error("Не удалось занять порт $PORT")
+            val active = instance
+            if (active == null) {
+                TelegramState.error(
+                    "Не удалось занять порты $PORT–${PORT + MAX_PORT_ATTEMPTS - 1}",
+                )
                 ByeDpi.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return@launch
             }
-            server = instance
+            server = active
+            val dpiNote = if (dpiError.isNotBlank()) " (ByeDPI не запустился: $dpiError)" else ""
             TelegramState.running(
-                message = "Прокси запущен, жду Telegram",
-                link = link,
+                message = "Прокси запущен, жду Telegram$dpiNote",
+                link = linkRef,
+                port = portRef,
                 clients = 0,
                 bytesUp = 0,
                 bytesDown = 0,
                 route = "",
             )
             val manager = getSystemService(NotificationManager::class.java)
-            manager.notify(NOTIFICATION_ID, notification("Прокси запущен · 127.0.0.1:$PORT"))
+            val portNote = if (portRef == PORT) "" else " (порт $PORT занят, взят $portRef)"
+            manager.notify(
+                NOTIFICATION_ID,
+                notification("Прокси запущен · 127.0.0.1:$portRef$portNote"),
+            )
         }
     }
 
@@ -151,6 +173,7 @@ class TelegramProxyService : Service() {
         private const val CHANNEL = "telegram_proxy"
         private const val NOTIFICATION_ID = 1443
         private const val PORT = 1443
+        private const val MAX_PORT_ATTEMPTS = 16
         private const val ACTION_START = "com.devcustrom.wireproxy.START_TG"
         private const val ACTION_STOP = "com.devcustrom.wireproxy.STOP_TG"
         private const val EXTRA_DPI = "dpi"

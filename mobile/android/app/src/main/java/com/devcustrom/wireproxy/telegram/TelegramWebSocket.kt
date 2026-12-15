@@ -4,9 +4,11 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import com.devcustrom.wireproxy.core.VpnSocketProtector
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,6 +17,38 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import javax.net.SocketFactory
+
+private class ProtectedSocketFactory : SocketFactory() {
+    override fun createSocket(): Socket =
+        Socket().also { VpnSocketProtector.protect(it) }
+
+    override fun createSocket(host: String, port: Int): Socket =
+        createSocket().apply { connect(InetSocketAddress(host, port)) }
+
+    override fun createSocket(
+        host: String,
+        port: Int,
+        localHost: InetAddress,
+        localPort: Int,
+    ): Socket = createSocket().apply {
+        bind(InetSocketAddress(localHost, localPort))
+        connect(InetSocketAddress(host, port))
+    }
+
+    override fun createSocket(host: InetAddress, port: Int): Socket =
+        createSocket().apply { connect(InetSocketAddress(host, port)) }
+
+    override fun createSocket(
+        address: InetAddress,
+        port: Int,
+        localAddress: InetAddress,
+        localPort: Int,
+    ): Socket = createSocket().apply {
+        bind(InetSocketAddress(localAddress, localPort))
+        connect(InetSocketAddress(address, port))
+    }
+}
 
 /**
  * Blocking facade over OkHttp's WebSocket. The bridge code needs ordered
@@ -57,6 +91,7 @@ internal class TelegramWebSocket private constructor(
             url: String,
             timeoutSeconds: Long = 6,
             byedpiPort: Int? = null,
+            protectFromVpn: Boolean = true,
         ): TelegramWebSocket {
             val builder = OkHttpClient.Builder()
                 .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
@@ -77,6 +112,9 @@ internal class TelegramWebSocket private constructor(
                         return Dns.SYSTEM.lookup(hostname)
                     }
                 })
+            if (protectFromVpn && VpnSocketProtector.isActive) {
+                builder.socketFactory(ProtectedSocketFactory())
+            }
             if (byedpiPort != null) {
                 builder.proxy(
                     Proxy(

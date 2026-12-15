@@ -1,6 +1,7 @@
 package com.devcustrom.wireproxy.telegram
 
 import android.util.Log
+import com.devcustrom.wireproxy.core.VpnSocketProtector
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
@@ -162,30 +163,32 @@ class TelegramProxyServer(
         relayInit: ByteArray,
     ): Upstream? {
         val routes = wsRoutes(dc, media)
-        val winner = connectAnyWs(routes)
+        // Like the desktop sidecar: try direct first (protected from our own
+        // TUN), then fall back to the VPN tunnel when one is running.
+        val direct = connectAnyWs(routes, protectFromVpn = true)
+        var viaVpn = false
+        var winner = direct
+        if (winner == null && VpnSocketProtector.isActive) {
+            winner = connectAnyWs(routes, protectFromVpn = false)
+            viaVpn = winner != null
+        }
         if (winner != null) {
             val (session, host) = winner
             if (session.send(relayInit)) {
-                lastRoute = if (host.endsWith(".web.telegram.org")) {
-                    "ws:$host"
-                } else {
-                    "cf:$host"
-                }
-                Log.i(TAG, "upstream via $host")
+                val kind = if (host.endsWith(".web.telegram.org")) "ws" else "cf"
+                lastRoute = (if (viaVpn) "vpn:$kind:$host" else "$kind:$host")
+                Log.i(TAG, "upstream via $lastRoute")
                 return WsUpstream(session)
             }
             session.close()
         }
         val ip = dcIp(dc)
-        val tcp = connectTcp(ip)
-        if (tcp != null) {
-            tcp.outputStream.write(relayInit)
-            tcp.outputStream.flush()
-            lastRoute = "tcp:$ip"
-            Log.i(TAG, "upstream via tcp $ip")
-            return TcpUpstream(tcp)
-        }
-        return null
+        val tcp = connectTcp(ip) ?: return null
+        tcp.socket.outputStream.write(relayInit)
+        tcp.socket.outputStream.flush()
+        lastRoute = tcp.route
+        Log.i(TAG, "upstream via ${tcp.route}")
+        return TcpUpstream(tcp.socket)
     }
 
     private fun wsRoutes(dc: Int, media: Boolean): List<Pair<String, String>> {
@@ -194,11 +197,10 @@ class TelegramProxyServer(
         lastRoute
             ?.takeIf { it.startsWith("ws:") || it.startsWith("cf:") }
             ?.substringAfter(':')
-            ?.takeIf { host ->
-                host.startsWith("kws$hostDc.") || host.startsWith("kws$hostDc-")
-            }
+            ?.takeIf { host -> host.startsWith("kws$hostDc.") }
             ?.let { names += it }
-        if (media) names += "kws$hostDc-1.web.telegram.org"
+        // The -1 media endpoints on the shared edge accept the WS upgrade but
+        // stall instead of relaying payload; regular kwsN relays media too.
         names += "kws$hostDc.web.telegram.org"
         TelegramRoutes.domains.take(4).forEach { names += "kws$hostDc.$it" }
         return names.map { host -> "wss://$host/apiws" to host }
@@ -206,6 +208,7 @@ class TelegramProxyServer(
 
     private suspend fun connectAnyWs(
         routes: List<Pair<String, String>>,
+        protectFromVpn: Boolean,
     ): Pair<TelegramWebSocket, String>? {
         if (routes.isEmpty()) return null
         val result = CompletableDeferred<Pair<TelegramWebSocket, String>?>()
@@ -218,7 +221,12 @@ class TelegramProxyServer(
                     // through a SOCKS proxy would pass the blocked hostname and
                     // make ByeDPI resolve it, so DPI applies to the raw TCP
                     // fallback instead.
-                    TelegramWebSocket.connect(url, WEBSOCKET_TIMEOUT_SECONDS, null)
+                    TelegramWebSocket.connect(
+                        url,
+                        WEBSOCKET_TIMEOUT_SECONDS,
+                        null,
+                        protectFromVpn = protectFromVpn,
+                    )
                 }.onFailure {
                     Log.d(TAG, "route $host failed: ${it.message}")
                 }.getOrNull()
@@ -238,7 +246,9 @@ class TelegramProxyServer(
         return winner
     }
 
-    private fun connectTcp(ip: String): Socket? {
+    private data class TcpConnection(val socket: Socket, val route: String)
+
+    private fun connectTcp(ip: String): TcpConnection? {
         val proxyPort = byedpiPort
         if (proxyPort != null) {
             val proxied = runCatching {
@@ -253,16 +263,28 @@ class TelegramProxyServer(
                     tcpNoDelay = true
                 }
             }.getOrNull()
-            if (proxied != null) return proxied
+            if (proxied != null) return TcpConnection(proxied, "byedpi:$ip")
         }
-        return runCatching {
+        connectDirect(ip, protectFromVpn = true)?.let {
+            return TcpConnection(it, "tcp:$ip")
+        }
+        if (VpnSocketProtector.isActive) {
+            connectDirect(ip, protectFromVpn = false)?.let {
+                return TcpConnection(it, "vpn:tcp:$ip")
+            }
+        }
+        return null
+    }
+
+    private fun connectDirect(ip: String, protectFromVpn: Boolean): Socket? =
+        runCatching {
             Socket().apply {
+                if (protectFromVpn) VpnSocketProtector.protect(this)
                 connect(InetSocketAddress(ip, DC_PORT), TCP_TIMEOUT_MS)
                 soTimeout = 0
                 tcpNoDelay = true
             }
         }.getOrNull()
-    }
 
     private suspend fun bridge(
         socket: Socket,

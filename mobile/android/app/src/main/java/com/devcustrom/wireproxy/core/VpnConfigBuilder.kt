@@ -17,13 +17,31 @@ object VpnConfigBuilder {
         require(outbounds.length() > 0) { "Нет outbound-профиля" }
 
         val directSettings = JSONObject().put("domainStrategy", "UseIP")
+        val directOutbound = JSONObject()
+            .put("tag", "direct")
+            .put("protocol", "freedom")
+            .put("settings", directSettings)
         if (dpi) {
-            directSettings.put(
-                "fragment",
-                JSONObject()
-                    .put("packets", "tlshello")
-                    .put("length", "100-200")
-                    .put("interval", "10-20"),
+            // Xray 26.x moved TLS fragmentation to streamSettings.finalmask.
+            directOutbound.put(
+                "streamSettings",
+                JSONObject().put(
+                    "finalmask",
+                    JSONObject().put(
+                        "tcp",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("type", "fragment")
+                                .put(
+                                    "settings",
+                                    JSONObject()
+                                        .put("packets", "tlshello")
+                                        .put("length", "100-200")
+                                        .put("delay", "10-20"),
+                                ),
+                        ),
+                    ),
+                ),
             )
         }
 
@@ -31,12 +49,7 @@ object VpnConfigBuilder {
         for (index in 0 until outbounds.length()) {
             allOutbounds.put(outbounds.getJSONObject(index))
         }
-        allOutbounds.put(
-            JSONObject()
-                .put("tag", "direct")
-                .put("protocol", "freedom")
-                .put("settings", directSettings),
-        )
+        allOutbounds.put(directOutbound)
         allOutbounds.put(JSONObject().put("tag", "dns-out").put("protocol", "dns"))
         allOutbounds.put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
 
@@ -62,12 +75,39 @@ object VpnConfigBuilder {
             .distinct()
             .map { if (it.startsWith("domain:") || it.startsWith("full:")) it else "domain:$it" }
         if (domains.isNotEmpty()) {
-            rules.put(
-                JSONObject()
-                    .put("type", "field")
-                    .put("domain", JSONArray(domains))
-                    .put("outboundTag", "direct"),
-            )
+            if (dpi) {
+                rules.put(
+                    JSONObject()
+                        .put("type", "field")
+                        .put("network", "tcp")
+                        .put("domain", JSONArray(domains))
+                        .put("outboundTag", "direct"),
+                )
+                // QUIC can't be TLS-fragmented; force browsers to fall back
+                // to TCP when DPI bypass is active for direct domains.
+                rules.put(
+                    JSONObject()
+                        .put("type", "field")
+                        .put("network", "udp")
+                        .put("port", 443)
+                        .put("domain", JSONArray(domains))
+                        .put("outboundTag", "block"),
+                )
+                rules.put(
+                    JSONObject()
+                        .put("type", "field")
+                        .put("network", "udp")
+                        .put("domain", JSONArray(domains))
+                        .put("outboundTag", "direct"),
+                )
+            } else {
+                rules.put(
+                    JSONObject()
+                        .put("type", "field")
+                        .put("domain", JSONArray(domains))
+                        .put("outboundTag", "direct"),
+                )
+            }
         }
         rules.put(
             JSONObject()

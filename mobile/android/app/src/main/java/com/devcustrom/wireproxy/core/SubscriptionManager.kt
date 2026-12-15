@@ -22,7 +22,20 @@ object SubscriptionManager {
     private const val SYNC_NAME = "wireproxy-subscription-sync"
     private const val SYNC_NOW_NAME = "wireproxy-subscription-sync-now"
     private const val MAX_LINKS = 500
+    private const val IGARECK_PER_SOURCE = 40
     private val supported = listOf("vless://", "vmess://", "trojan://", "ss://")
+    private val IGARECK_BLACK = listOf(
+        "BLACK_VLESS_RUS.txt",
+        "BLACK_SS+All_RUS.txt",
+        "BLACK_VLESS_RUS_mobile.txt",
+        "BLACK_SS_WEAK_DPI_RUS.txt",
+    )
+    private val IGARECK_WHITE = listOf(
+        "Vless-Reality-White-Lists-Rus-Mobile.txt",
+        "WHITE-CIDR-RU-all.txt",
+        "WHITE-CIDR-RU-checked.txt",
+        "WHITE-SNI-RU-all.txt",
+    )
 
     suspend fun add(context: Context, url: String): SubscriptionRefresh {
         SubscriptionStore.init(context)
@@ -35,7 +48,40 @@ object SubscriptionManager {
         return refresh(context, subscription.id)
     }
 
-    suspend fun refresh(context: Context, id: Long): SubscriptionRefresh {
+    /**
+     * Adds the public igareck/vpn-configs-for-russia lists (same BLACK and
+     * WHITE groups as the desktop panel). Existing URLs are refreshed instead
+     * of duplicated.
+     */
+    suspend fun importPreset(context: Context, group: String): SubscriptionRefresh {
+        SubscriptionStore.init(context)
+        val files = when (group.lowercase()) {
+            "black" -> IGARECK_BLACK
+            "white" -> IGARECK_WHITE
+            else -> return SubscriptionRefresh(error = "Неизвестный набор: $group")
+        }
+        var added = 0
+        var firstError: String? = null
+        for (file in files) {
+            val url = "https://raw.githack.com/igareck/vpn-configs-for-russia/main/$file"
+            val subscription = SubscriptionStore.items.firstOrNull { it.url == url }
+                ?: SubscriptionStore.add(url, "igareck · $file")
+            val result = refresh(context, subscription.id, IGARECK_PER_SOURCE)
+            if (result.error != null) {
+                if (firstError == null) firstError = "${file}: ${result.error}"
+            } else {
+                added += result.added
+            }
+        }
+        schedule(context)
+        return SubscriptionRefresh(added = added, error = firstError)
+    }
+
+    suspend fun refresh(
+        context: Context,
+        id: Long,
+        maxLinks: Int = MAX_LINKS,
+    ): SubscriptionRefresh {
         SubscriptionStore.init(context)
         val subscription = SubscriptionStore.items.firstOrNull { it.id == id }
             ?: return SubscriptionRefresh(error = "Подписка не найдена")
@@ -44,7 +90,7 @@ object SubscriptionManager {
             val links = SubscriptionFetcher.links(text)
                 .filter { link -> supported.any { link.lowercase().startsWith(it) } }
                 .distinct()
-                .take(MAX_LINKS)
+                .take(maxLinks)
             if (links.isEmpty()) {
                 SubscriptionStore.update(id, System.currentTimeMillis(), "В подписке нет ссылок")
                 return SubscriptionRefresh(error = "В подписке не найдено поддерживаемых ссылок")

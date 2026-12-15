@@ -33,17 +33,18 @@ class TelegramProxyServiceInstrumentedTest {
                 Thread.sleep(250)
             }
             val status = TelegramState.status.value
+            val port = if (status.port > 0) status.port else 1443
             assertTrue("service did not start: ${status.message}", status.running)
             assertTrue(
                 "unexpected link: ${status.link}",
-                status.link.startsWith("tg://proxy?server=127.0.0.1&port=1443&secret=dd"),
+                status.link.startsWith("tg://proxy?server=127.0.0.1&port=$port&secret=dd"),
             )
             org.junit.Assert.assertEquals(
                 "secret must be 32 hex chars",
                 32,
                 status.link.substringAfter("secret=dd").length,
             )
-            val constructor = MtProtoTestClient.reqPq(1443, TelegramSettings.secret())
+            val constructor = MtProtoTestClient.reqPq(port, TelegramSettings.secret())
             assertTrue(
                 "expected resPQ, got 0x${constructor.toString(16)} route=${status.route}",
                 MtProtoTestClient.isResPq(constructor),

@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import com.devcustrom.wireproxy.MainActivity
 import com.devcustrom.wireproxy.core.AppSettings
 import com.devcustrom.wireproxy.core.TunnelState
+import com.devcustrom.wireproxy.core.VpnSocketProtector
 import com.devcustrom.wireproxy.core.XrayBridge
 import hev.htproxy.TProxyService
 import java.io.File
@@ -93,6 +94,7 @@ class WireproxyVpnService : VpnService() {
             return
         }
         tun = descriptor
+        VpnSocketProtector.attach(this)
         XrayBridge.attachVpn(this)
         val tested = XrayBridge.test(config)
         if (!tested.success) {
@@ -158,6 +160,7 @@ class WireproxyVpnService : VpnService() {
     }
 
     private fun closeTun() {
+        VpnSocketProtector.detach(this)
         runCatching { tun?.close() }
         tun = null
     }

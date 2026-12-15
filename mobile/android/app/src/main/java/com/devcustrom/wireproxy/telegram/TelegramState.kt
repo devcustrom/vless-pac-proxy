@@ -8,6 +8,7 @@ data class TelegramStatus(
     val running: Boolean = false,
     val message: String = "Telegram-прокси выключен",
     val link: String = "",
+    val port: Int = 0,
     val clients: Int = 0,
     val bytesUp: Long = 0,
     val bytesDown: Long = 0,
@@ -29,6 +30,7 @@ object TelegramState {
     fun running(
         message: String,
         link: String,
+        port: Int,
         clients: Int,
         bytesUp: Long,
         bytesDown: Long,
@@ -38,6 +40,7 @@ object TelegramState {
             running = true,
             message = message,
             link = link,
+            port = port,
             clients = clients,
             bytesUp = bytesUp,
             bytesDown = bytesDown,
