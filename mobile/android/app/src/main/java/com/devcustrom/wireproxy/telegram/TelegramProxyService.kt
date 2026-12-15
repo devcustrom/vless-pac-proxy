@@ -74,7 +74,7 @@ class TelegramProxyService : Service() {
                 val candidateServer = TelegramProxyServer(
                     secret = TelegramSettings.secret(),
                     port = candidate,
-                    byedpiPort = if (useDpi) ByeDpi.PORT else null,
+                    byedpiPort = if (useDpi) ByeDpi.activePort else null,
                 ) { clients, up, down, route ->
                     val message = if (route.isBlank()) {
                         "Жду подключения Telegram"

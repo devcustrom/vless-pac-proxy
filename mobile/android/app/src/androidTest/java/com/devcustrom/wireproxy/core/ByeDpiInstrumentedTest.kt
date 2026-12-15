@@ -21,7 +21,7 @@ class ByeDpiInstrumentedTest {
         try {
             assertTrue(ByeDpi.running)
             val client = OkHttpClient.Builder()
-                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", ByeDpi.PORT)))
+                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", ByeDpi.activePort)))
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .build()

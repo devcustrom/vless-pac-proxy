@@ -23,6 +23,10 @@ object ByeDpi {
     var lastError: String? = null
         private set
 
+    @Volatile
+    var activePort: Int = PORT
+        private set
+
     val running: Boolean
         get() = process?.isAlive == true
 
@@ -38,11 +42,12 @@ object ByeDpi {
             lastError = "ByeDPI-бинарник не найден"
             return false
         }
+        val port = Ports.pickFree(PORT)
         val args = mutableListOf(
             binary.absolutePath,
             "-i", "127.0.0.1",
             "-I", "0.0.0.0",
-            "-p", PORT.toString(),
+            "-p", port.toString(),
             "-x", "0",
             "-U",
         )
@@ -51,7 +56,8 @@ object ByeDpi {
             process = ProcessBuilder(args)
                 .redirectErrorStream(true)
                 .start()
-            if (waitUntilReady()) {
+            if (waitUntilReady(port)) {
+                activePort = port
                 refs = 1
                 true
             } else {
@@ -86,7 +92,7 @@ object ByeDpi {
         }
     }
 
-    private fun waitUntilReady(): Boolean {
+    private fun waitUntilReady(port: Int): Boolean {
         val deadline = System.currentTimeMillis() + 2500
         while (System.currentTimeMillis() < deadline) {
             if (process?.isAlive != true) {
@@ -95,7 +101,7 @@ object ByeDpi {
             }
             runCatching {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress("127.0.0.1", PORT), 150)
+                    socket.connect(InetSocketAddress("127.0.0.1", port), 150)
                     return true
                 }
             }
@@ -112,10 +118,11 @@ object ByeDpi {
             "--disorder", "3+s",
             "--auto=torst",
         )
+        // Zaprett's strategy-yt-new-fix (CiDPI short args): confirmed to
+        // bypass YouTube throttling on Android when run outside the VPN.
         else -> listOf(
-            "--split", "1+s",
-            "--disorder", "1+s",
-            "--auto=torst",
+            "-d1", "-s1+s", "-d3+s", "-s6+s", "-d9+s", "-s12+s",
+            "-d15+s", "-s20+s", "-d25+s", "-s30+s", "-d35+s", "-a1",
         )
     }
 }

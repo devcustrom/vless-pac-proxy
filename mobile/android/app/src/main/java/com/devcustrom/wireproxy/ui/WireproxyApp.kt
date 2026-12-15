@@ -355,6 +355,17 @@ fun WireproxyApp(
         }
     }
 
+    fun restartVpnForSettings(): Boolean {
+        if (!tunnel.running) return false
+        val profile = ProfileStore.active
+        if (profile == null) {
+            toast("Активный VPN-профиль не выбран")
+            return false
+        }
+        WireproxyVpnService.restart(context, buildVpnConfig(profile))
+        return true
+    }
+
     fun restartTelegramForDpi() {
         if (!telegram.running) return
         TelegramProxyService.stop(context)
@@ -368,15 +379,16 @@ fun WireproxyApp(
 
     fun setDpi(enabled: Boolean) {
         AppSettings.updateDpi(enabled)
-        if (tunnel.running) {
-            toast("VPN: переподключите VPN, чтобы применить обход DPI")
-        }
+        val vpnRestarted = restartVpnForSettings()
         restartTelegramForDpi()
+        if (vpnRestarted) toast("Перезапускаю VPN с обходом DPI: ${if (enabled) "вкл" else "выкл"}")
     }
 
     fun setDpiMode(mode: String) {
         AppSettings.updateDpiMode(mode)
+        val vpnRestarted = restartVpnForSettings()
         restartTelegramForDpi()
+        if (vpnRestarted) toast("Перезапускаю VPN со стратегией ByeDPI: $mode")
     }
 
     fun addYoutubeDpiPreset() {
@@ -406,27 +418,9 @@ fun WireproxyApp(
             if (telegram.running) restartTelegramForDpi()
         }
         if (tunnel.running) {
-            val profile = ProfileStore.active
-            if (profile == null) {
-                toast("Домены YouTube добавлены, но активный профиль не выбран")
-                return
-            }
-            WireproxyVpnService.stop(context)
-            scope.launch {
-                kotlinx.coroutines.delay(1200)
-                runCatching { WireproxyVpnService.start(context, buildVpnConfig(profile)) }
-                    .onSuccess { toast("YouTube через DPI: VPN перезапущен") }
-                    .onFailure {
-                        toast(
-                            "Домены добавлены, но VPN не перезапустился: ${it.message}. " +
-                                "Переподключите VPN вручную",
-                        )
-                    }
-            }
-            toast(
-                if (added > 0) "Добавлено доменов YouTube: $added, перезапускаю VPN…"
-                else "Домены YouTube уже в списке, перезапускаю VPN…",
-            )
+            if (!restartVpnForSettings()) return
+            val note = if (dpiWas) "" else ", обход DPI включён"
+            toast("YouTube: добавлено $added доменов$note, перезапускаю VPN…")
         } else {
             val dpiNote = if (dpiWas) "" else ", обход DPI включён"
             toast("YouTube через DPI: добавлено $added доменов$dpiNote")
