@@ -8,7 +8,6 @@ VERSION="$1"
 BIN="$2"
 OUT="$3"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-AR_BIN="${AR:-ar}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT"
@@ -22,7 +21,7 @@ cp "$HERE/wireproxy-router.init" "$DIST/wireproxy-router.init"
 cp "$HERE/install.sh" "$DIST/install.sh"
 cp "$HERE/uninstall.sh" "$DIST/uninstall.sh"
 chmod 755 "$DIST/wireproxy-router.init" "$DIST/install.sh" "$DIST/uninstall.sh"
-tar -czf "$OUT/wireproxy-router-linux-arm64.tar.gz" -C "$WORK" "$NAME"
+tar -czf "$OUT/wireproxy-router-linux-arm64.tar.gz" --mode="u+rwx,go+rx" -C "$WORK" "$NAME"
 cp "$HERE/remote-install.sh" "$OUT/wireproxy-router-install.sh"
 chmod 755 "$OUT/wireproxy-router-install.sh"
 
@@ -49,13 +48,10 @@ Architecture: aarch64_generic
 Installed-Size: ${SIZE}
 Description: Wireproxy Router — LAN gateway, transparent VPN/DPI and Telegram proxy with web panel.
 EOF
-tar -czf "$IPK/control.tar.gz" -C "$IPK/control" ./control ./postinst ./prerm
-tar -czf "$IPK/data.tar.gz" -C "$IPK/data" ./usr ./etc ./opt
+tar -czf "$IPK/control.tar.gz" --mode="u+rwx,go+rx" -C "$IPK/control" ./control ./postinst ./prerm
+tar -czf "$IPK/data.tar.gz" --mode="u+rwx,go+rx" -C "$IPK/data" ./usr ./etc ./opt
 printf '2.0\n' > "$IPK/debian-binary"
 rm -f "$OUT/wireproxy-router_${VERSION}_aarch64_generic.ipk"
-(
-  cd "$IPK"
-  "$AR_BIN" r "$OUT/wireproxy-router_${VERSION}_aarch64_generic.ipk" \
-    debian-binary control.tar.gz data.tar.gz
-)
+tar -czf "$OUT/wireproxy-router_${VERSION}_aarch64_generic.ipk" -C "$IPK" \
+  ./debian-binary ./data.tar.gz ./control.tar.gz
 ls -lh "$OUT"/wireproxy-router*
