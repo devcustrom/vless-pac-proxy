@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.devcustrom.wireproxy.core.AppSettings
+import com.devcustrom.wireproxy.core.AutoRouteStore
 import com.devcustrom.wireproxy.core.ImportBus
 import com.devcustrom.wireproxy.core.ProfileStore
 import com.devcustrom.wireproxy.core.SubscriptionManager
@@ -50,6 +51,7 @@ class MainActivity : ComponentActivity() {
         }
         AppSettings.init(this)
         ProfileStore.init(this)
+        AutoRouteStore.init(this)
         SubscriptionStore.init(this)
         TelegramSettings.init(this)
         SubscriptionManager.schedule(this)

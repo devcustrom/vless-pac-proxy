@@ -15,6 +15,7 @@ import com.devcustrom.wireproxy.core.AppSettings
 import com.devcustrom.wireproxy.core.ByeDpi
 import com.devcustrom.wireproxy.core.Ports
 import com.devcustrom.wireproxy.core.TunnelState
+import com.devcustrom.wireproxy.core.VpnRuntime
 import com.devcustrom.wireproxy.core.VpnSocketProtector
 import com.devcustrom.wireproxy.core.XrayBridge
 import hev.htproxy.TProxyService
@@ -95,7 +96,14 @@ class WireproxyVpnService : VpnService() {
             return
         }
         val inboundPort = Ports.pickFree(SOCKS_PORT)
-        json.optJSONArray("inbounds")?.optJSONObject(0)?.put("port", inboundPort)
+        var probePort = Ports.pickFree(SOCKS_PORT + 1)
+        if (probePort == inboundPort) {
+            probePort = Ports.pickFree(inboundPort + 1)
+        }
+        val inbounds = json.optJSONArray("inbounds")
+        (findInbound(json, "tun-in") ?: inbounds?.optJSONObject(0))
+            ?.put("port", inboundPort)
+        findInbound(json, "vpn-probe")?.put("port", probePort)
         val byedpiOutbound = findOutbound(json, "byedpi")
         if (byedpiOutbound != null) {
             if (useByeDpi) {
@@ -199,7 +207,12 @@ class WireproxyVpnService : VpnService() {
             cleanupAfterFailure()
             return
         }
-        val note = if (AppSettings.dpiEnabled && useByeDpi) " + ByeDPI" else ""
+        VpnRuntime.set(probePort)
+        val note = when {
+            AppSettings.dpiEnabled && useByeDpi -> " + ByeDPI"
+            AppSettings.dpiEnabled -> " (ByeDPI не запустился)"
+            else -> ""
+        }
         TunnelState.running("VPN включён$note")
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, notification("VPN включён$note"))
@@ -210,6 +223,15 @@ class WireproxyVpnService : VpnService() {
         for (index in 0 until outbounds.length()) {
             val outbound = outbounds.optJSONObject(index) ?: continue
             if (outbound.optString("tag") == tag) return outbound
+        }
+        return null
+    }
+
+    private fun findInbound(config: JSONObject, tag: String): JSONObject? {
+        val inbounds = config.optJSONArray("inbounds") ?: return null
+        for (index in 0 until inbounds.length()) {
+            val inbound = inbounds.optJSONObject(index) ?: continue
+            if (inbound.optString("tag") == tag) return inbound
         }
         return null
     }
@@ -230,6 +252,7 @@ class WireproxyVpnService : VpnService() {
     }
 
     private fun stopCore() {
+        VpnRuntime.clear()
         runCatching { TProxyService.TProxyStopService() }
         XrayBridge.stop()
         XrayBridge.resetDns()
@@ -251,6 +274,7 @@ class WireproxyVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        VpnRuntime.clear()
         runCatching { TProxyService.TProxyStopService() }
         runCatching { XrayBridge.stop() }
         XrayBridge.resetDns()

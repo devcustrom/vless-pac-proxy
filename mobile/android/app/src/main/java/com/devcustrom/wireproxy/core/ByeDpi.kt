@@ -18,6 +18,7 @@ object ByeDpi {
     private const val TAG = "ByeDpi"
     private var process: Process? = null
     private var refs = 0
+    private var activeMode: String? = null
 
     @Volatile
     var lastError: String? = null
@@ -33,9 +34,17 @@ object ByeDpi {
     /** Starts ByeDPI (or reuses it) and takes one reference. */
     @Synchronized
     fun start(context: Context, mode: String = "medium"): Boolean {
-        if (running) {
+        if (running && activeMode == mode) {
             refs += 1
             return true
+        }
+        var held = 0
+        if (running) {
+            // Strategy changed while another component (e.g. Telegram proxy)
+            // still holds a reference: restart ciadpi with the new args and
+            // preserve the existing references.
+            held = refs
+            stopProcess()
         }
         val binary = File(context.applicationInfo.nativeLibraryDir, "libciadpi.so")
         if (!binary.isFile) {
@@ -43,22 +52,25 @@ object ByeDpi {
             return false
         }
         val port = Ports.pickFree(PORT)
+        // Match Zaprett's ciadpi invocation: don't pass -I (binding to an IPv4
+        // address disables IPv6 in ciadpi) or -U (it isn't needed for TCP).
         val args = mutableListOf(
             binary.absolutePath,
-            "-i", "127.0.0.1",
-            "-I", "0.0.0.0",
-            "-p", port.toString(),
+            "--ip", "127.0.0.1",
+            "--port", port.toString(),
             "-x", "0",
-            "-U",
         )
         args += strategy(mode)
         return try {
             process = ProcessBuilder(args)
                 .redirectErrorStream(true)
+                .redirectOutput(File(context.cacheDir, "byedpi.log"))
                 .start()
             if (waitUntilReady(port)) {
                 activePort = port
-                refs = 1
+                activeMode = mode
+                lastError = null
+                refs = held + 1
                 true
             } else {
                 stopProcess()
@@ -82,6 +94,7 @@ object ByeDpi {
     @Synchronized
     private fun stopProcess() {
         refs = 0
+        activeMode = null
         val current = process ?: return
         process = null
         runCatching { current.destroy() }

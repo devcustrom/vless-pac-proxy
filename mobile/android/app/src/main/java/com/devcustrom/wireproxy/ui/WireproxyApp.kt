@@ -72,6 +72,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.devcustrom.wireproxy.BuildConfig
 import com.devcustrom.wireproxy.core.AppSettings
+import com.devcustrom.wireproxy.core.AutoRouteChecker
+import com.devcustrom.wireproxy.core.AutoRouteStore
 import com.devcustrom.wireproxy.core.ImportBus
 import com.devcustrom.wireproxy.core.Profile
 import com.devcustrom.wireproxy.core.ProfileStore
@@ -103,6 +105,9 @@ private enum class Tab(val label: String, val icon: ImageVector) {
     Settings("Настройки", Icons.Default.Settings),
 }
 
+private fun probeCodeText(code: String): String =
+    if (code == "000") "нет ответа" else code
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WireproxyApp(
@@ -116,6 +121,9 @@ fun WireproxyApp(
     var checkDone by remember { mutableStateOf(0) }
     var checkTotal by remember { mutableStateOf(0) }
     var importingPreset by remember { mutableStateOf(false) }
+    var autoChecking by remember { mutableStateOf(false) }
+    var autoDone by remember { mutableStateOf(0) }
+    var autoTotal by remember { mutableStateOf(0) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -246,6 +254,10 @@ fun WireproxyApp(
             toast("Сначала остановите VPN")
             return
         }
+        if (autoChecking) {
+            toast("Дождитесь окончания проверки авто-маршрутов")
+            return
+        }
         if (checking) {
             toast("Проверка уже идёт")
             return
@@ -328,11 +340,16 @@ fun WireproxyApp(
         outbounds = JSONArray(profile.outboundsJson),
         dpi = AppSettings.dpiEnabled,
         directDomains = AppSettings.directDomainList(),
+        autoRoutes = AutoRouteStore.routeMap(),
     )
 
     fun toggleVpn() {
         if (tunnel.running) {
             WireproxyVpnService.stop(context)
+            return
+        }
+        if (autoChecking) {
+            toast("Проверяю авто-маршруты, подождите…")
             return
         }
         val profile = ProfileStore.active
@@ -366,6 +383,56 @@ fun WireproxyApp(
         return true
     }
 
+    fun checkAutoRoutes() {
+        if (autoChecking) return
+        val profile = ProfileStore.active
+        if (profile == null) {
+            toast("Сначала импортируйте VPN-профиль")
+            tab = Tab.Profiles
+            return
+        }
+        val domains = AutoRouteStore.domains()
+        if (domains.isEmpty()) {
+            toast("Добавьте домены в авто-маршруты")
+            return
+        }
+        autoChecking = true
+        autoDone = 0
+        autoTotal = domains.size
+        scope.launch {
+            try {
+                val before = AutoRouteStore.routeMap()
+                val checked = AutoRouteChecker.checkAll(context, profile) { done, total ->
+                    autoDone = done
+                    autoTotal = total
+                }
+                val changed = before != AutoRouteStore.routeMap()
+                val restarted = changed && restartVpnForSettings()
+                val direct = AutoRouteStore.decisions.values.count { it.route == "direct" }
+                toast(
+                    "Авто-маршруты: $checked доменов, напрямую $direct" +
+                        if (restarted) ", перезапускаю VPN…" else "",
+                )
+            } catch (error: Throwable) {
+                toast(error.message ?: "Не удалось проверить авто-маршруты")
+            } finally {
+                autoChecking = false
+                autoDone = 0
+                autoTotal = 0
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!autoChecking &&
+            ProfileStore.active != null &&
+            AutoRouteStore.domains().isNotEmpty() &&
+            AutoRouteStore.hasStale()
+        ) {
+            checkAutoRoutes()
+        }
+    }
+
     fun restartTelegramForDpi() {
         if (!telegram.running) return
         TelegramProxyService.stop(context)
@@ -392,16 +459,7 @@ fun WireproxyApp(
     }
 
     fun addYoutubeDpiPreset() {
-        val preset = listOf(
-            "youtube.com",
-            "youtu.be",
-            "youtube-nocookie.com",
-            "googlevideo.com",
-            "ytimg.com",
-            "ggpht.com",
-            "youtubei.googleapis.com",
-            "youtube.googleapis.com",
-        )
+        val preset = VpnConfigBuilder.YOUTUBE_DOMAINS
         val existing = AppSettings.directDomainList().toMutableList()
         val known = existing.map { it.lowercase() }.toMutableSet()
         var added = 0
@@ -413,17 +471,31 @@ fun WireproxyApp(
         }
         AppSettings.updateDirectDomains(existing.joinToString("\n"))
         val dpiWas = AppSettings.dpiEnabled
-        if (!dpiWas) {
-            AppSettings.updateDpi(true)
-            if (telegram.running) restartTelegramForDpi()
-        }
+        if (!dpiWas) AppSettings.updateDpi(true)
+        val modeChanged = AppSettings.dpiMode != "medium"
+        if (modeChanged) AppSettings.updateDpiMode("medium")
+        if (telegram.running && (!dpiWas || modeChanged)) restartTelegramForDpi()
         if (tunnel.running) {
             if (!restartVpnForSettings()) return
-            val note = if (dpiWas) "" else ", обход DPI включён"
-            toast("YouTube: добавлено $added доменов$note, перезапускаю VPN…")
+            toast("YouTube: добавлено $added доменов, ByeDPI yt-new-fix, перезапускаю VPN…")
         } else {
-            val dpiNote = if (dpiWas) "" else ", обход DPI включён"
-            toast("YouTube через DPI: добавлено $added доменов$dpiNote")
+            val profile = ProfileStore.active
+            if (profile == null) {
+                toast("YouTube через DPI сохранён, но нет активного VPN-профиля")
+                return
+            }
+            if (!vpnPermissionGranted) {
+                onRequestVpnPermission()
+                toast("Подтвердите разрешение VPN и нажмите «YouTube через DPI» ещё раз")
+                return
+            }
+            runCatching {
+                WireproxyVpnService.start(context, buildVpnConfig(profile))
+            }.onSuccess {
+                toast("YouTube через DPI: добавлено $added доменов, запускаю VPN…")
+            }.onFailure {
+                toast(it.message ?: "Не удалось запустить VPN")
+            }
         }
     }
 
@@ -533,6 +605,10 @@ fun WireproxyApp(
                     onDpi = ::setDpi,
                     onDpiMode = ::setDpiMode,
                     onYoutubeDpi = ::addYoutubeDpiPreset,
+                    autoChecking = autoChecking,
+                    autoDone = autoDone,
+                    autoTotal = autoTotal,
+                    onCheckAutoRoutes = ::checkAutoRoutes,
                 )
             }
         }
@@ -1126,11 +1202,16 @@ private fun SettingsScreen(
     onDpi: (Boolean) -> Unit,
     onDpiMode: (String) -> Unit,
     onYoutubeDpi: () -> Unit,
+    autoChecking: Boolean,
+    autoDone: Int,
+    autoTotal: Int,
+    onCheckAutoRoutes: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val update by UpdateManager.state.collectAsState()
     var showApps by remember { mutableStateOf(false) }
+    val autoDomains = AutoRouteStore.domains()
     fun toast(text: String) {
         android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_LONG).show()
     }
@@ -1260,6 +1341,83 @@ private fun SettingsScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Text("Авто-маршруты (напрямую или VPN)", fontWeight = FontWeight.Medium)
+            OutlinedTextField(
+                value = AutoRouteStore.domainsText,
+                onValueChange = { AutoRouteStore.updateDomains(it) },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("chatgpt.com\nyoutube.com") },
+                minLines = 3,
+                maxLines = 6,
+            )
+            Text(
+                "Для каждого домена приложение проверяет прямой путь (через ByeDPI, если " +
+                    "включён обход DPI) и через активный VPN-профиль. Выбирается самый быстрый " +
+                    "рабочий путь; если оба недоступны, остаётся прошлый маршрут (по умолчанию VPN). " +
+                    "Изменения применяются после проверки или перезапуска VPN.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = onCheckAutoRoutes,
+                enabled = !autoChecking && autoDomains.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
+            ) {
+                Text(if (autoChecking) "Проверяю маршруты…" else "Проверить маршруты")
+            }
+            if (autoChecking && autoTotal > 0) {
+                LinearProgressIndicator(
+                    progress = { autoDone.toFloat() / autoTotal.toFloat() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Проверено $autoDone из $autoTotal",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            autoDomains.forEach { domain ->
+                val decision = AutoRouteStore.decisions[domain]
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(domain, fontWeight = FontWeight.Medium)
+                        val routeText = when {
+                            decision == null -> "не проверено · по умолчанию VPN"
+                            !decision.available ->
+                                "нет ответа · остаётся " +
+                                    if (decision.route == "direct") "напрямую" else "VPN"
+                            decision.route == "direct" ->
+                                "Напрямую · ${decision.latencyMs} мс"
+                            else -> "VPN · ${decision.latencyMs} мс"
+                        }
+                        Text(
+                            routeText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (decision?.available == false) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        if (decision != null) {
+                            Text(
+                                "напрямую ${probeCodeText(decision.direct.code)} " +
+                                    "${decision.direct.ms} мс · VPN " +
+                                    "${probeCodeText(decision.vpn.code)} ${decision.vpn.ms} мс",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    IconButton(onClick = { AutoRouteStore.removeDomain(domain) }) {
+                        Icon(Icons.Default.Delete, contentDescription = "Убрать домен")
+                    }
+                }
+            }
             Button(
                 onClick = onYoutubeDpi,
                 modifier = Modifier.fillMaxWidth(),

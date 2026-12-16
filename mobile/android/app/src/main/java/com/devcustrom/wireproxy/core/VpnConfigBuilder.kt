@@ -8,15 +8,17 @@ import org.json.JSONObject
  * libXray's share-link converter.
  */
 object VpnConfigBuilder {
-    private val YOUTUBE_DOMAINS = listOf(
+    val YOUTUBE_DOMAINS = listOf(
         "youtube.com",
         "youtu.be",
+        "yt.be",
         "youtube-nocookie.com",
         "googlevideo.com",
         "ytimg.com",
         "ggpht.com",
         "youtubei.googleapis.com",
         "youtube.googleapis.com",
+        "lh3.googleusercontent.com",
     )
 
     fun build(
@@ -25,6 +27,7 @@ object VpnConfigBuilder {
         socksPort: Int = 25346,
         directDomains: List<String> = emptyList(),
         byedpiPort: Int? = if (dpi) ByeDpi.PORT else null,
+        autoRoutes: Map<String, String> = emptyMap(),
     ): String {
         require(outbounds.length() > 0) { "Нет outbound-профиля" }
 
@@ -98,12 +101,32 @@ object VpnConfigBuilder {
             .put("::1/128")
             .put("fc00::/7")
             .put("fe80::/10")
+        val dnsIps = JSONArray()
+            .put("1.1.1.1/32")
+            .put("8.8.8.8/32")
         val rules = JSONArray()
+            // The VPN probe inbound is used while the tunnel is running to
+            // test the VPN profile independently of all other routing rules.
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("inboundTag", JSONArray().put("vpn-probe"))
+                    .put("outboundTag", vpnTag),
+            )
             .put(
                 JSONObject()
                     .put("type", "field")
                     .put("port", 53)
                     .put("outboundTag", "dns-out"),
+            )
+            // Xray's DoH client dials through routing, and the first outbound
+            // is the VPN profile. Keep DNS resolution independent of it so a
+            // direct/ByeDPI domain can still resolve when the VPN is down.
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("ip", dnsIps)
+                    .put("outboundTag", "direct"),
             )
 
         val rawDomains = directDomains
@@ -118,51 +141,96 @@ object VpnConfigBuilder {
             value in YOUTUBE_DOMAINS || YOUTUBE_DOMAINS.any { value.endsWith(".$it") }
         }
         val directDpiTag = if (byedpiPort != null) "byedpi" else "direct"
+        val autoDirectDomains = autoRoutes.entries
+            .filter { it.key.isNotBlank() && it.value.equals("direct", ignoreCase = true) }
+            .map { ruleDomain(it.key) }
+            .distinct()
+        val autoVpnDomains = autoRoutes.entries
+            .filter { it.key.isNotBlank() && !it.value.equals("direct", ignoreCase = true) }
+            .map { ruleDomain(it.key) }
+            .distinct()
+        // Direct-first fallback: prefer the direct/ByeDPI path, and let
+        // Xray's observatory switch the balancer to the VPN profile when that
+        // path stops answering.
+        val useBalancer = (
+            youtubeRequested ||
+                (dpi && (domains.isNotEmpty() || autoDirectDomains.isNotEmpty()))
+            ) && directDpiTag != vpnTag
+        val directRoute = if (useBalancer) {
+            JSONObject().put("balancerTag", "direct-first")
+        } else {
+            JSONObject().put("outboundTag", directDpiTag)
+        }
 
         if (youtubeRequested) {
-            // YouTube direct through TLS fragmentation is not enough on many
-            // Russian ISPs; ByeDPI (ciadpi) with Zaprett's strategy-yt-new-fix
-            // handles it, and observatory falls back to the VPN profile when
-            // direct/byedpi cannot reach YouTube.
+            // Zaprett's strategy-yt-new-fix goes straight to ciadpi first;
+            // the balancer falls back to the VPN profile if direct is dead.
             val youtubeRules = JSONArray(YOUTUBE_DOMAINS.map { "domain:$it" })
             rules.put(
                 JSONObject()
                     .put("type", "field")
                     .put("network", "tcp")
                     .put("domain", youtubeRules)
-                    .put("balancerTag", "youtube-dpi"),
+                    .put("outboundTag", directDpiTag),
             )
+            val youtubeRule = rules.getJSONObject(rules.length() - 1)
+            youtubeRule.remove("outboundTag")
+            for (key in directRoute.keys()) {
+                youtubeRule.put(key, directRoute.get(key))
+            }
         }
         if (domains.isNotEmpty()) {
             if (dpi) {
-                rules.put(
-                    JSONObject()
-                        .put("type", "field")
-                        .put("network", "tcp")
-                        .put("domain", JSONArray(domains))
-                        .put("outboundTag", directDpiTag),
-                )
-                // QUIC can't be TLS-fragmented; force browsers to fall back
-                // to TCP when DPI bypass is active for direct domains.
-                rules.put(
-                    JSONObject()
-                        .put("type", "field")
-                        .put("network", "udp")
-                        .put("port", 443)
-                        .put("domain", JSONArray(domains))
-                        .put("outboundTag", "block"),
-                )
-                rules.put(
-                    JSONObject()
-                        .put("type", "field")
-                        .put("network", "udp")
-                        .put("domain", JSONArray(domains))
-                        .put("outboundTag", "direct"),
-                )
+                val directRule = JSONObject()
+                    .put("type", "field")
+                    .put("network", "tcp")
+                    .put("domain", JSONArray(domains))
+                for (key in directRoute.keys()) {
+                    directRule.put(key, directRoute.get(key))
+                }
+                rules.put(directRule)
             } else {
                 rules.put(
                     JSONObject()
                         .put("type", "field")
+                        .put("domain", JSONArray(domains))
+                        .put("outboundTag", "direct"),
+                )
+            }
+        }
+        if (autoDirectDomains.isNotEmpty()) {
+            val autoDirectRule = JSONObject()
+                .put("type", "field")
+                .put("network", "tcp")
+                .put("domain", JSONArray(autoDirectDomains))
+            for (key in directRoute.keys()) {
+                autoDirectRule.put(key, directRoute.get(key))
+            }
+            rules.put(autoDirectRule)
+        }
+        if (autoVpnDomains.isNotEmpty()) {
+            rules.put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("domain", JSONArray(autoVpnDomains))
+                    .put("outboundTag", vpnTag),
+            )
+        }
+        if (dpi) {
+            // QUIC can't be desynced/fragmented by ByeDPI; block it globally
+            // so browsers and the YouTube app fall back to TCP.
+            rules.put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("network", "udp")
+                    .put("port", 443)
+                    .put("outboundTag", "block"),
+            )
+            if (domains.isNotEmpty()) {
+                rules.put(
+                    JSONObject()
+                        .put("type", "field")
+                        .put("network", "udp")
                         .put("domain", JSONArray(domains))
                         .put("outboundTag", "direct"),
                 )
@@ -179,24 +247,32 @@ object VpnConfigBuilder {
             .put("domainStrategy", "AsIs")
             .put("rules", rules)
         var observatory: JSONObject? = null
-        if (youtubeRequested) {
-            val selector = JSONArray()
-                .put(directDpiTag)
-                .put(vpnTag)
+        if (useBalancer) {
+            // Selector contains only the direct path, so whenever its probe is
+            // alive it is always chosen (strict direct-first). If the probe
+            // reports it dead, leastPing returns empty and the balancer uses
+            // fallbackTag -> VPN profile.
             routing.put(
                 "balancers",
                 JSONArray().put(
                     JSONObject()
-                        .put("tag", "youtube-dpi")
-                        .put("selector", selector)
+                        .put("tag", "direct-first")
+                        .put("selector", JSONArray().put(directDpiTag))
                         .put("fallbackTag", vpnTag)
                         .put("strategy", JSONObject().put("type", "leastPing")),
                 ),
             )
             observatory = JSONObject()
-                .put("subjectSelector", JSONArray().put(directDpiTag).put(vpnTag))
-                .put("probeURL", "https://www.youtube.com/")
-                .put("probeInterval", "30s")
+                .put("subjectSelector", JSONArray().put(directDpiTag))
+                .put(
+                    "probeURL",
+                    if (youtubeRequested) {
+                        "https://www.youtube.com/"
+                    } else {
+                        "https://cp.cloudflare.com/generate_204"
+                    },
+                )
+                .put("probeInterval", "15s")
                 .put("enableConcurrency", true)
         }
 
@@ -221,28 +297,38 @@ object VpnConfigBuilder {
             )
             .put(
                 "inbounds",
-                JSONArray().put(
-                    JSONObject()
-                        .put("listen", "127.0.0.1")
-                        .put("port", socksPort)
-                        .put("protocol", "socks")
-                        .put(
-                            "settings",
-                            JSONObject().put("auth", "noauth").put("udp", true),
-                        )
-                        .put(
-                            "sniffing",
-                            JSONObject()
-                                .put("enabled", true)
-                                .put(
-                                    "destOverride",
-                                    JSONArray().put("http").put("tls").put("quic"),
-                                )
-                                // Keep the original IP so sniffing only informs
-                                // routing and never triggers an internal DNS lookup.
-                                .put("routeOnly", true),
-                        ),
-                ),
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("tag", "tun-in")
+                            .put("listen", "127.0.0.1")
+                            .put("port", socksPort)
+                            .put("protocol", "socks")
+                            .put(
+                                "settings",
+                                JSONObject().put("auth", "noauth").put("udp", true),
+                            )
+                            .put(
+                                "sniffing",
+                                JSONObject()
+                                    .put("enabled", true)
+                                    .put(
+                                        "destOverride",
+                                        JSONArray().put("http").put("tls").put("quic"),
+                                    )
+                                    // Keep the original IP so sniffing only informs
+                                    // routing and never triggers an internal DNS lookup.
+                                    .put("routeOnly", true),
+                            ),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("tag", "vpn-probe")
+                            .put("listen", "127.0.0.1")
+                            .put("port", if (socksPort < 65535) socksPort + 1 else socksPort)
+                            .put("protocol", "socks")
+                            .put("settings", JSONObject().put("auth", "noauth").put("udp", false)),
+                    ),
             )
             .put("outbounds", allOutbounds)
             .put("routing", routing)
@@ -250,5 +336,14 @@ object VpnConfigBuilder {
             config.put("observatory", observatory)
         }
         return config.toString()
+    }
+
+    private fun ruleDomain(raw: String): String {
+        val value = raw.trim().lowercase()
+        return if (value.startsWith("domain:") || value.startsWith("full:")) {
+            value
+        } else {
+            "domain:$value"
+        }
     }
 }
