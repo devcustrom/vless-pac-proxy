@@ -1,0 +1,29 @@
+[package]
+name = "wireproxy-router"
+version = "0.7.11"
+edition = "2021"
+rust-version = "1.88"
+description = "Wireproxy Router — LAN gateway, transparent proxy, DPI bypass and Telegram proxy for OpenWrt/NanoPi"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["http1", "tokio", "json"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
+hex = "0.4"
+percent-encoding = "2"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "fs", "signal"] }
+url = "2"
+wireproxy-mobile-core = { path = "../mobile/rust" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

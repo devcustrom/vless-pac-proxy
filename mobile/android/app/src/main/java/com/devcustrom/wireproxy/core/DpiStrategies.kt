@@ -7,6 +7,8 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
@@ -19,6 +21,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -315,7 +318,10 @@ data class StrategyProbeResult(
  * YouTube through it and records the fastest working strategy.
  */
 object ByeDpiStrategyTester {
-    private const val TEST_URL = "https://www.youtube.com/"
+    private val TEST_URLS = listOf(
+        "https://www.youtube.com/",
+        "https://redirector.googlevideo.com/",
+    )
     private const val MAX_PARALLEL = 3
 
     suspend fun testAll(
@@ -389,6 +395,12 @@ object ByeDpiStrategyTester {
             val started = System.nanoTime()
             val client = OkHttpClient.Builder()
                 .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
+                .dns(object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        val resolved = InetAddress.getAllByName(hostname)
+                        return resolved.filterIsInstance<Inet4Address>().ifEmpty { resolved.toList() }
+                    }
+                })
                 .connectTimeout(3, TimeUnit.SECONDS)
                 .readTimeout(4, TimeUnit.SECONDS)
                 .callTimeout(5, TimeUnit.SECONDS)
@@ -396,20 +408,21 @@ object ByeDpiStrategyTester {
                 .followSslRedirects(true)
                 .retryOnConnectionFailure(false)
                 .build()
-            val request = Request.Builder()
-                .url(TEST_URL)
-                .header("User-Agent", "wireproxy-strategy-probe/1")
-                .get()
-                .build()
-            client.newCall(request).execute().use { response ->
-                val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1)
-                val code = response.code.toString()
-                if (AutoRouteLogic.usable(code)) {
-                    StrategyProbeResult(ms, null)
-                } else {
-                    StrategyProbeResult(null, "HTTP $code")
+            for (url in TEST_URLS) {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "wireproxy-strategy-probe/1")
+                    .get()
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val code = response.code.toString()
+                    if (!AutoRouteLogic.usable(code)) {
+                        return StrategyProbeResult(null, "$url HTTP $code")
+                    }
                 }
             }
+            val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1)
+            StrategyProbeResult(ms, null)
         } catch (error: Throwable) {
             StrategyProbeResult(null, error.message ?: error.javaClass.simpleName)
         } finally {

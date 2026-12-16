@@ -136,7 +136,7 @@ object VpnConfigBuilder {
         val domains = rawDomains.map {
             if (it.startsWith("domain:") || it.startsWith("full:")) it else "domain:$it"
         }
-        val youtubeRequested = rawDomains.any { raw ->
+        val youtubeRequested = dpi || rawDomains.any { raw ->
             val value = raw.lowercase().removePrefix("domain:").removePrefix("full:")
             value in YOUTUBE_DOMAINS || YOUTUBE_DOMAINS.any { value.endsWith(".$it") }
         }
@@ -293,7 +293,7 @@ object VpnConfigBuilder {
                 "dns",
                 JSONObject()
                     .put("servers", dnsServers)
-                    .put("queryStrategy", "UseIP"),
+                    .put("queryStrategy", "UseIPv4"),
             )
             .put(
                 "inbounds",
@@ -453,7 +453,7 @@ object VpnConfigBuilder {
                 "dns",
                 JSONObject()
                     .put("servers", dnsServers)
-                    .put("queryStrategy", "UseIP"),
+                    .put("queryStrategy", "UseIPv4"),
             )
             .put(
                 "inbounds",

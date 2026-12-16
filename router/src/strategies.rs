@@ -1,0 +1,349 @@
+use std::fs::File;
+use std::net::TcpListener;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+
+use crate::engines::{ensure_engine, EngineKind};
+use crate::state::{random_hex, StoredState, Strategy};
+
+pub const YT_NEW_FIX: &str =
+    "-d1 -s1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1";
+
+const INDEX_URL: &str =
+    "https://raw.githubusercontent.com/CherretGit/zaprett-repo/refs/heads/main/index.json";
+const STRATEGY_BASE: &str =
+    "https://raw.githubusercontent.com/CherretGit/zaprett-repo/refs/heads/main/files/strategies/byedpi/";
+
+pub fn builtin_strategies() -> Vec<Strategy> {
+    vec![
+        Strategy {
+            id: "strategy-yt-new-fix".into(),
+            name: "strategy-yt-new-fix".into(),
+            args: YT_NEW_FIX.into(),
+            source: "builtin".into(),
+            latency_ms: None,
+            available: None,
+            last_error: None,
+            checked_at: 0,
+        },
+        Strategy {
+            id: "light".into(),
+            name: "Лёгкая (disorder 1)".into(),
+            args: "--disorder 1".into(),
+            source: "builtin".into(),
+            latency_ms: None,
+            available: None,
+            last_error: None,
+            checked_at: 0,
+        },
+        Strategy {
+            id: "aggressive".into(),
+            name: "Агрессивная".into(),
+            args: "--split 1+s --disorder 3+s --auto=torst".into(),
+            source: "builtin".into(),
+            latency_ms: None,
+            available: None,
+            last_error: None,
+            checked_at: 0,
+        },
+    ]
+}
+
+pub fn ensure_builtins(state: &mut StoredState) {
+    for builtin in builtin_strategies() {
+        if !state.strategies.iter().any(|s| s.id == builtin.id) {
+            state.strategies.push(builtin);
+        }
+    }
+}
+
+pub fn parse_args(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+                has_token = true;
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    has_token = true;
+                } else if ch.is_whitespace() {
+                    if has_token {
+                        tokens.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+        .into_iter()
+        .filter(|t| {
+            !t.trim().is_empty()
+                && t != "$hostlist"
+                && t != "$ipset"
+                && !t.starts_with('#')
+        })
+        .collect()
+}
+
+pub fn args_for(state: &StoredState, id: &str) -> Vec<String> {
+    if id == "light" {
+        return parse_args("--disorder 1");
+    }
+    if id == "aggressive" {
+        return parse_args("--split 1+s --disorder 3+s --auto=torst");
+    }
+    if id == "medium" {
+        return parse_args(YT_NEW_FIX);
+    }
+    if let Some(strategy) = state.strategies.iter().find(|s| s.id == id) {
+        let parsed = parse_args(&strategy.args);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(fallback) = state.strategies.iter().find(|s| s.id == "strategy-yt-new-fix") {
+        let parsed = parse_args(&fallback.args);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    parse_args(YT_NEW_FIX)
+}
+
+pub fn strategy_name(state: &StoredState, id: &str) -> String {
+    if id == "medium" {
+        return "strategy-yt-new-fix".into();
+    }
+    state
+        .strategies
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+pub async fn refresh_strategies() -> Result<Vec<Strategy>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(format!("wireproxy-router/{}", crate::state::APP_VERSION))
+        .build()?;
+    let index_text = client
+        .get(INDEX_URL)
+        .send()
+        .await
+        .context("не удалось загрузить index.json Zaprett")?
+        .error_for_status()?
+        .text()
+        .await?;
+    let index: Value = serde_json::from_str(&index_text)?;
+    let mut ids = Vec::new();
+    if let Some(items) = index.get("items").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("byedpi") {
+                continue;
+            }
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                let id = id.trim();
+                if !id.is_empty() && !ids.iter().any(|x: &String| x == id) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        bail!("в репозитории Zaprett не найдены byedpi-стратегии");
+    }
+    let mut result = Vec::new();
+    for id in ids {
+        let url = format!("{STRATEGY_BASE}{id}.txt");
+        let text = match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
+            _ => continue,
+        };
+        let args = text.trim().to_string();
+        if args.is_empty() || parse_args(&args).is_empty() {
+            continue;
+        }
+        result.push(Strategy {
+            id: id.clone(),
+            name: id,
+            args,
+            source: "zaprett".into(),
+            latency_ms: None,
+            available: None,
+            last_error: None,
+            checked_at: 0,
+        });
+    }
+    if result.is_empty() {
+        bail!("стратегии Zaprett не загрузились");
+    }
+    Ok(result)
+}
+
+fn pick_free_port(preferred: u16) -> u16 {
+    for port in preferred..=preferred.saturating_add(16) {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    preferred
+}
+
+pub struct StrategyTestResult {
+    pub id: String,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+pub async fn test_strategies(
+    data_dir: &Path,
+    strategies: Vec<Strategy>,
+    concurrency: usize,
+) -> Vec<StrategyTestResult> {
+    let binary = match ensure_engine(data_dir, EngineKind::ByeDpi).await {
+        Ok(path) => path,
+        Err(error) => {
+            return strategies
+                .into_iter()
+                .map(|s| StrategyTestResult {
+                    id: s.id,
+                    latency_ms: None,
+                    error: Some(format!("{error:#}")),
+                })
+                .collect();
+        }
+    };
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    let mut join = tokio::task::JoinSet::new();
+    for (index, strategy) in strategies.into_iter().enumerate() {
+        let binary = binary.clone();
+        let semaphore = semaphore.clone();
+        let port = pick_free_port(1400 + ((index % 20) as u16) * 20);
+        let data_dir = data_dir.to_path_buf();
+        join.spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            let result = test_one(&data_dir, &binary, &strategy, port).await;
+            StrategyTestResult {
+                id: strategy.id,
+                latency_ms: result.0,
+                error: result.1,
+            }
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(item) = join.join_next().await {
+        if let Ok(result) = item {
+            out.push(result);
+        }
+    }
+    out
+}
+
+async fn test_one(
+    data_dir: &Path,
+    binary: &Path,
+    strategy: &Strategy,
+    port: u16,
+) -> (Option<u64>, Option<String>) {
+    let tokens = parse_args(&strategy.args);
+    if tokens.is_empty() {
+        return (None, Some("пустые аргументы".into()));
+    }
+    let log_path = data_dir.join(format!("strategy-{}.log", random_hex(4)));
+    let log = match File::create(&log_path) {
+        Ok(file) => file,
+        Err(error) => return (None, Some(format!("лог: {error}"))),
+    };
+    let mut child = match tokio::process::Command::new(binary)
+        .arg("--ip")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("-x")
+        .arg("0")
+        .args(&tokens)
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return (None, Some(format!("запуск ciadpi: {error}"))),
+    };
+    let ready = wait_ready(&mut child, port, Duration::from_millis(2500)).await;
+    if !ready {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return (None, Some("ciadpi не открыл порт".into()));
+    }
+    let started = Instant::now();
+    let client = reqwest::Client::builder()
+        .proxy(match reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")) {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                let _ = child.kill().await;
+                return (None, Some(format!("socks proxy: {error}")));
+            }
+        })
+        .timeout(Duration::from_secs(5))
+        .user_agent("wireproxy-router-strategy-probe/1")
+        .build();
+    let result = match client {
+        Ok(client) => {
+            match client.get("https://www.youtube.com/").send().await {
+                Ok(response) => {
+                    let code = response.status().as_u16();
+                    if code < 500 && code != 403 && code != 451 {
+                        let ms = started.elapsed().as_millis() as u64;
+                        (Some(ms.max(1)), None)
+                    } else {
+                        (None, Some(format!("HTTP {code}")))
+                    }
+                }
+                Err(error) => (None, Some(format!("запрос: {error}"))),
+            }
+        }
+        Err(error) => (None, Some(format!("клиент: {error}"))),
+    };
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let _ = std::fs::remove_file(log_path);
+    result
+}
+
+async fn wait_ready(child: &mut tokio::process::Child, port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return false;
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}

@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.devcustrom.wireproxy.MainActivity
 import com.devcustrom.wireproxy.core.AppSettings
 import com.devcustrom.wireproxy.core.ByeDpi
+import com.devcustrom.wireproxy.core.DpiStrategyStore
 import com.devcustrom.wireproxy.core.Ports
 import com.devcustrom.wireproxy.core.TunnelState
 import com.devcustrom.wireproxy.core.VpnRuntime
@@ -58,7 +59,7 @@ class WireproxyVpnService : VpnService() {
                 val restart = intent.action == ACTION_RESTART
                 val config = intent.getStringExtra(EXTRA_CONFIG)
                 val dpiOnly = intent.getBooleanExtra(EXTRA_DPI_ONLY, false)
-                if (config.isNullOrBlank()) {
+                if (config.isNullOrBlank() && !dpiOnly) {
                     TunnelState.error("Нет конфигурации VPN")
                     stopSelf()
                     return START_NOT_STICKY
@@ -78,7 +79,7 @@ class WireproxyVpnService : VpnService() {
                 // serializes start/stop/restart so a previous instance always
                 // releases its TUN and SOCKS port before the new one starts.
                 worker.launch {
-                    startTunnel(config, dpiOnly)
+                    startTunnel(config.orEmpty(), dpiOnly)
                 }
             }
         }
@@ -89,15 +90,15 @@ class WireproxyVpnService : VpnService() {
         stopCore()
         closeTun()
         AppSettings.init(this)
-
-        val useByeDpi = if (dpiOnly) {
-            ByeDpi.start(this, AppSettings.dpiMode)
-        } else {
-            AppSettings.dpiEnabled && ByeDpi.start(this, AppSettings.dpiMode)
+        if (dpiOnly) {
+            startDpiOnlyTunnel()
+            return
         }
+
+        val useByeDpi = AppSettings.dpiEnabled && ByeDpi.start(this, AppSettings.dpiMode)
         if (useByeDpi) {
             byedpiHeld = true
-        } else {
+        } else if (AppSettings.dpiEnabled) {
             Log.w(TAG, "ByeDPI not started: ${ByeDpi.lastError}")
         }
 
@@ -156,25 +157,7 @@ class WireproxyVpnService : VpnService() {
         }
         val finalConfig = json.toString()
 
-        val builder = Builder()
-            .setSession("Wireproxy")
-            .setMtu(MTU)
-            .addAddress("10.111.222.1", 32)
-            .addRoute("0.0.0.0", 0)
-            .addAddress("fd00:111:222::1", 128)
-            .addRoute("::", 0)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("2606:4700:4700::1111")
-            .setBlocking(true)
-        // Exclude our own package so Xray/ByeDPI/Telegram-proxy sockets are
-        // not dragged back into our TUN. This is also what lets a child
-        // ciadpi process bypass the VPN and do real direct DPI evasion.
-        runCatching { builder.addDisallowedApplication(packageName) }
-        AppSettings.excludedPackages
-            .filter { it != packageName }
-            .forEach { excluded ->
-                runCatching { builder.addDisallowedApplication(excluded) }
-            }
+        val builder = newVpnBuilder()
 
         val descriptor = runCatching { builder.establish() }.getOrElse {
             TunnelState.error("Не удалось создать TUN: ${it.message}")
@@ -201,17 +184,96 @@ class WireproxyVpnService : VpnService() {
             cleanupAfterFailure()
             return
         }
-        val hevConfig = File(cacheDir, "hev-tunnel.yml").apply {
+        val hevConfig = hevConfigFile(inboundPort)
+        if (!TProxyService.TProxyStartService(hevConfig.absolutePath, descriptor.fd)) {
+            TunnelState.error("hev-socks5-tunnel не запустился")
+            cleanupAfterFailure()
+            return
+        }
+        VpnRuntime.set(activeProbePort)
+        val note = when {
+            AppSettings.dpiEnabled && useByeDpi -> " + ByeDPI"
+            AppSettings.dpiEnabled -> " (ByeDPI не запустился)"
+            else -> ""
+        }
+        TunnelState.running("VPN включён$note", mode = "vpn")
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, notification("VPN включён$note"))
+    }
+
+    /**
+     * DPI-only tunnel follows Zaprett's model: hev-socks5-tunnel talks
+     * directly to ciadpi, so the exact same direct SOCKS path used by the
+     * strategy tester is what the device traffic gets. No Xray/VPN profile hop
+     * or DoH dependency is involved.
+     */
+    private fun startDpiOnlyTunnel() {
+        if (!ByeDpi.start(this, AppSettings.dpiMode)) {
+            val error = ByeDpi.lastError ?: "неизвестно"
+            TunnelState.error("ByeDPI не запустился: $error")
+            cleanupAfterFailure()
+            return
+        }
+        byedpiHeld = true
+        val builder = newVpnBuilder()
+        val descriptor = runCatching { builder.establish() }.getOrElse {
+            TunnelState.error("Не удалось создать TUN: ${it.message}")
+            cleanupAfterFailure()
+            return
+        }
+        if (descriptor == null) {
+            TunnelState.error("Android не выдал TUN (нет разрешения VPN?)")
+            cleanupAfterFailure()
+            return
+        }
+        tun = descriptor
+        VpnSocketProtector.attach(this)
+        val hevConfig = hevConfigFile(ByeDpi.activePort)
+        if (!TProxyService.TProxyStartService(hevConfig.absolutePath, descriptor.fd)) {
+            TunnelState.error("hev-socks5-tunnel не запустился")
+            cleanupAfterFailure()
+            return
+        }
+        VpnRuntime.clear()
+        val strategyName = DpiStrategyStore.nameFor(AppSettings.dpiMode)
+        val message = "DPI-обход включён · $strategyName"
+        TunnelState.running(message, mode = "dpi")
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, notification(message))
+    }
+
+    private fun newVpnBuilder(): Builder {
+        val builder = Builder()
+            .setSession("Wireproxy")
+            .setMtu(MTU)
+            .addAddress("10.111.222.1", 32)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("1.1.1.1")
+            .addDnsServer("8.8.8.8")
+            .setBlocking(true)
+        // Exclude our own package so Xray/ByeDPI/Telegram-proxy sockets are
+        // not dragged back into our TUN. This is also what lets a child
+        // ciadpi process bypass the VPN and do real direct DPI evasion.
+        runCatching { builder.addDisallowedApplication(packageName) }
+        AppSettings.excludedPackages
+            .filter { it != packageName }
+            .forEach { excluded ->
+                runCatching { builder.addDisallowedApplication(excluded) }
+            }
+        return builder
+    }
+
+    private fun hevConfigFile(socksPort: Int): File =
+        File(cacheDir, "hev-tunnel.yml").apply {
             writeText(
                 """
                 tunnel:
                   name: tun0
                   mtu: $MTU
                   ipv4: 10.111.222.1
-                  ipv6: 'fd00:111:222::1'
                 socks5:
                   address: 127.0.0.1
-                  port: $inboundPort
+                  port: $socksPort
                   udp: 'udp'
                 misc:
                   log-level: warn
@@ -219,32 +281,6 @@ class WireproxyVpnService : VpnService() {
                 """.trimIndent() + "\n",
             )
         }
-        if (!TProxyService.TProxyStartService(hevConfig.absolutePath, descriptor.fd)) {
-            TunnelState.error("hev-socks5-tunnel не запустился")
-            cleanupAfterFailure()
-            return
-        }
-        val manager = getSystemService(NotificationManager::class.java)
-        if (dpiOnly) {
-            VpnRuntime.clear()
-            val message = if (useByeDpi) {
-                "DPI-обход включён"
-            } else {
-                "DPI-обход включён (ByeDPI не запустился)"
-            }
-            TunnelState.running(message, mode = "dpi")
-            manager.notify(NOTIFICATION_ID, notification(message))
-        } else {
-            VpnRuntime.set(activeProbePort)
-            val note = when {
-                AppSettings.dpiEnabled && useByeDpi -> " + ByeDPI"
-                AppSettings.dpiEnabled -> " (ByeDPI не запустился)"
-                else -> ""
-            }
-            TunnelState.running("VPN включён$note", mode = "vpn")
-            manager.notify(NOTIFICATION_ID, notification("VPN включён$note"))
-        }
-    }
 
     private fun findOutbound(config: JSONObject, tag: String): JSONObject? {
         val outbounds = config.optJSONArray("outbounds") ?: return null

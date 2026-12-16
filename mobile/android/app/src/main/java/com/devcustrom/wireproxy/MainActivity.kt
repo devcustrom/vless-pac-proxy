@@ -57,7 +57,6 @@ class MainActivity : ComponentActivity() {
         SubscriptionStore.init(this)
         TelegramSettings.init(this)
         SubscriptionManager.schedule(this)
-        SubscriptionManager.syncNow(this)
         UpdatePrefs.init(this)
         UpdateScheduler.schedule(this)
         setContent {

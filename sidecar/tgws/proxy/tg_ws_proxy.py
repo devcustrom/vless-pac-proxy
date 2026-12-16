@@ -662,8 +662,8 @@ def _apply_managed_config(path: str, status_override: Optional[str] = None) -> d
         raise ValueError("managed config must be a JSON object")
 
     host = str(data.get("host", "127.0.0.1")).strip()
-    if host not in ("127.0.0.1", "::1", "localhost"):
-        raise ValueError("managed mode allows only loopback host")
+    if host not in ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::"):
+        raise ValueError("managed mode allows only loopback or wildcard host")
     port = int(data.get("port", 1443))
     if not 1 <= port <= 65535:
         raise ValueError("invalid port")

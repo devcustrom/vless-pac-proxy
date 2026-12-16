@@ -12,6 +12,8 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class SubscriptionRefresh(
     val added: Int = 0,
@@ -205,10 +207,51 @@ class SubscriptionWorker(
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         return runCatching {
-            SubscriptionManager.refreshAll(applicationContext)
+            ProfileStore.init(applicationContext)
+            val updated = SubscriptionManager.refreshAll(applicationContext)
+            val profiles = ProfileStore.items.toList()
+            val needsCheck = updated > 0 ||
+                profiles.none { it.checkedAt != null || it.latencyMs != null } ||
+                ProfileStore.active?.let { it.checkedAt != null && it.latencyMs == null } == true
+            if (needsCheck &&
+                profiles.isNotEmpty() &&
+                !TunnelState.status.value.running
+            ) {
+                autoTestProfiles(profiles)
+            }
             Result.success()
         }.getOrElse {
             Result.retry()
+        }
+    }
+
+    private suspend fun autoTestProfiles(profiles: List<Profile>) {
+        val configs = profiles.map { profile ->
+            JSONObject()
+                .put("outbounds", JSONArray(profile.outboundsJson))
+                .toString()
+        }
+        val results = withContext(Dispatchers.IO) {
+            XrayBridge.pingBatch(configs)
+        }
+        withContext(Dispatchers.Main) {
+            var bestId: Long? = null
+            var bestMs = Long.MAX_VALUE
+            profiles.forEachIndexed { index, profile ->
+                val result = results.getOrNull(index)
+                val ms = result?.takeIf { it.success }?.delayMs
+                val error = if (ms == null) {
+                    result?.error?.takeIf { it.isNotBlank() } ?: "нет ответа"
+                } else {
+                    null
+                }
+                ProfileStore.setCheckResult(profile.id, ms, error)
+                if (ms != null && ms < bestMs) {
+                    bestMs = ms
+                    bestId = profile.id
+                }
+            }
+            bestId?.let { ProfileStore.select(it) }
         }
     }
 }

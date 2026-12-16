@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wireproxy Router</title>
+<style>
+:root{--bg:#0f1115;--card:#171a21;--line:#2a2f3a;--text:#e9edf3;--muted:#9aa5b5;--accent:#38a8ff;--ok:#43d17a;--warn:#f4c95d;--err:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.4}
+header{padding:18px 16px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+header h1{font-size:20px;margin:0}main{max-width:1180px;margin:0 auto;padding:16px;display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px}.card h2{font-size:16px;margin:0 0 10px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.grow{flex:1;min-width:0}
+input,textarea,select,button{font:inherit;color:var(--text);background:#10131a;border:1px solid var(--line);border-radius:10px;padding:9px 11px}
+textarea{width:100%;min-height:76px;resize:vertical}input,textarea{width:100%}
+button{cursor:pointer;background:#1d2330}button.primary{background:var(--accent);color:#00131f;border-color:var(--accent);font-weight:700}button.danger{background:#3a1a1d;border-color:#6b2b31;color:#ffc8cc}button:disabled{opacity:.55;cursor:default}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+.pill.ok{color:#baf7d0;border-color:#1f6b42;background:#123020}.pill.err{color:#ffd0d4;border-color:#6b2b31;background:#33181b}.pill.warn{color:#ffe7a8;border-color:#66551e;background:#2d2712}
+.muted{color:var(--muted);font-size:13px}.small{font-size:12px}.item{border:1px solid var(--line);border-radius:12px;padding:10px;margin-top:8px;display:flex;gap:8px;align-items:center}
+.item .meta{flex:1;min-width:0;word-break:break-word}.item .name{font-weight:600;font-size:14px}.subline{font-size:12px;color:var(--muted);word-break:break-all}
+label.inline{display:flex;align-items:center;gap:8px;font-size:14px;margin:6px 0}label.inline input{width:auto}
+.section{margin-top:12px}.error{color:var(--err);font-size:13px;margin-top:8px}.ok{color:var(--ok);font-size:13px;margin-top:8px}
+pre{background:#0b0d12;border:1px solid var(--line);border-radius:10px;padding:10px;max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-word}
+.hidden{display:none!important}
+.login{max-width:420px;margin:10vh auto;padding:24px;background:var(--card);border:1px solid var(--line);border-radius:20px}
+code{background:#0b0d12;padding:2px 6px;border-radius:6px;word-break:break-all}
+.badge{font-size:12px;padding:2px 7px;border-radius:7px;border:1px solid var(--line);color:var(--muted)}
+.badge.ok{color:#baf7d0;border-color:#1f6b42}.badge.err{color:#ffd0d4;border-color:#6b2b31}
+</style>
+</head>
+<body>
+<div id="login" class="login hidden">
+  <h1 style="margin-top:0">Wireproxy Router</h1>
+  <p class="muted">Введите токен панели. Он находится в <code>/opt/wireproxy-router/panel-token</code> и печатается установщиком.</p>
+  <input id="tokenInput" placeholder="Токен панели" autocomplete="off">
+  <div class="row" style="margin-top:10px"><button class="primary grow" onclick="doLogin()">Войти</button></div>
+  <div id="loginError" class="error"></div>
+</div>
+
+<div id="app" class="hidden">
+<header>
+  <div><h1>Wireproxy Router</h1><div class="muted small" id="version"></div></div>
+  <div class="row" id="statusPills"></div>
+</header>
+<main>
+  <section class="card">
+    <h2>Подключение</h2>
+    <div id="runtimeInfo" class="muted small"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="primary" id="btnConnect" onclick="connectActive()">Подключить</button>
+      <button id="btnDisconnect" onclick="disconnect()">Отключить</button>
+      <button id="btnDpiOnly" onclick="toggleDpiOnly()">DPI без VPN</button>
+    </div>
+    <div class="muted small" style="margin-top:8px">Прозрачный режим включает TPROXY для LAN, перенаправляет DNS на NanoPi и режет QUIC. DPI без VPN работает без профиля сервера.</div>
+    <div id="runtimeError" class="error"></div>
+    <div class="section"><div class="small muted">Локальный домен Telegram: <a id="localDomainLink" href="#" target="_blank" style="color:var(--accent)"></a></div></div>
+    <div class="section"><div class="small muted">Telegram-ссылка:</div><code id="tgLink" style="display:block;margin-top:4px"></code></div>
+  </section>
+
+  <section class="card">
+    <h2>Серверы и подписки</h2>
+    <textarea id="profileInput" placeholder="vless://… / vmess://… / trojan://… / ss://… / WireGuard [Interface]…"></textarea>
+    <div class="row" style="margin-top:8px"><button class="primary" onclick="addProfile()">Добавить сервер</button></div>
+    <div id="profiles"></div>
+    <div class="section">
+      <div class="small muted">Подписка (URL со списком ссылок)</div>
+      <div class="row" style="margin-top:6px"><input id="subInput" class="grow" placeholder="https://…/subscription"><button onclick="addSubscription()">Добавить</button></div>
+      <div id="subscriptions"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>DPI и маршруты</h2>
+    <label class="inline"><input type="checkbox" id="youtubeDpi"> YouTube и googlevideo через ByeDPI</label>
+    <label class="inline"><input type="checkbox" id="dpiEnabled"> Обход DPI включён</label>
+    <div class="small muted" style="margin-top:8px">Домены напрямую (по одному в строке)</div>
+    <textarea id="directDomains" placeholder="example.com&#10;youtube.com"></textarea>
+    <div class="row" style="margin-top:8px"><button class="primary" onclick="saveSettings()">Сохранить настройки</button></div>
+    <div class="section">
+      <div class="small muted">Стратегия ByeDPI: <b id="selectedStrategy"></b></div>
+      <div class="row" style="margin-top:8px">
+        <button onclick="refreshStrategies()" id="btnRefreshStrategies">Обновить из Zaprett</button>
+        <button onclick="autoStrategy()" id="btnAutoStrategy">Подобрать лучшую</button>
+      </div>
+      <div id="strategyStatus" class="muted small"></div>
+      <div id="strategies"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Telegram-прокси и локальный домен</h2>
+    <label class="inline"><input type="checkbox" id="telegramEnabled"> Запускать Telegram-прокси на NanoPi</label>
+    <div class="row" style="margin-top:8px">
+      <div class="grow"><div class="small muted">Порт</div><input id="telegramPort" type="number" min="1024" max="65535"></div>
+      <div class="grow"><div class="small muted">Локальный домен</div><input id="localDomain" placeholder="tg.lan"></div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <div class="grow"><div class="small muted">LAN IP роутера</div><input id="lanIp" placeholder="192.168.2.1"></div>
+      <div class="grow"><div class="small muted">IP для локального домена</div><input id="localIp" placeholder="192.168.2.254"></div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="primary" onclick="saveTelegramSettings()">Сохранить Telegram</button>
+      <button onclick="rotateSecret()">Сменить secret</button>
+    </div>
+    <div class="muted small" style="margin-top:8px">При переходе на локальный домен открывается страница с кнопкой «Добавить прокси в Telegram». Нужен включённый Telegram-прокси.</div>
+  </section>
+
+  <section class="card">
+    <h2>Логи</h2>
+    <div class="row"><button onclick="loadLogs()">Обновить логи</button></div>
+    <pre id="logs"></pre>
+  </section>
+</main>
+</div>
+
+<script>
+let token = localStorage.getItem('wpr_token') || new URLSearchParams(location.search).get('token') || '';
+if (token) localStorage.setItem('wpr_token', token);
+let S = null;
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: {'Content-Type':'application/json', ...(token ? {'X-WP-Token': token} : {}), ...(opts.headers || {})}
+  });
+  if (res.status === 401) { showLogin(); throw new Error('unauthorized'); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function showLogin() {
+  $('app').classList.add('hidden');
+  $('login').classList.remove('hidden');
+  $('tokenInput').value = token;
+}
+async function doLogin() {
+  const value = $('tokenInput').value.trim();
+  if (!value) return;
+  try {
+    const res = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token:value})});
+    if (!res.ok) throw new Error('Неверный токен');
+    token = value; localStorage.setItem('wpr_token', token);
+    $('login').classList.add('hidden'); $('app').classList.remove('hidden');
+    await load();
+  } catch (e) { $('loginError').textContent = e.message; }
+}
+
+async function load() {
+  try {
+    S = await api('/api/status');
+    render();
+  } catch (e) {
+    if (e.message !== 'unauthorized') showError(e.message);
+  }
+}
+
+function showError(msg) {
+  const el = $('runtimeError'); if (el) el.textContent = msg || '';
+}
+
+function render() {
+  if (!S) return;
+  $('login').classList.add('hidden'); $('app').classList.remove('hidden');
+  $('version').textContent = 'версия ' + S.version + ' · режим: ' + (S.settings.mode === 'vpn' ? 'VPN' : S.settings.mode === 'dpi' ? 'DPI без VPN' : 'выключен');
+  const rt = S.runtime || {};
+  const pills = [];
+  pills.push(`<span class="pill ${rt.xrayRunning ? 'ok' : ''}">Xray: ${rt.xrayRunning ? 'работает' : 'выкл'}</span>`);
+  pills.push(`<span class="pill ${rt.byedpiRunning ? 'ok' : ''}">ByeDPI: ${rt.byedpiRunning ? ':' + rt.byedpiPort : 'выкл'}</span>`);
+  pills.push(`<span class="pill ${rt.gatewayActive ? 'ok' : ''}">TPROXY: ${rt.gatewayActive ? 'вкл' : 'выкл'}</span>`);
+  pills.push(`<span class="pill ${rt.tgwsRunning ? 'ok' : ''}">Telegram: ${rt.tgwsRunning ? ':' + rt.tgwsPort : 'выкл'}</span>`);
+  $('statusPills').innerHTML = pills.join('');
+  $('runtimeInfo').innerHTML = `Активный профиль: <b>${esc(profileName(S.settings.activeProfile))}</b> · LAN: ${esc(S.settings.lanIp)} (${esc(S.settings.lanIf)}) · локальный IP: ${esc(S.settings.localIp)}`;
+  $('runtimeError').textContent = rt.lastError || '';
+  $('btnConnect').disabled = !S.settings.activeProfile || S.settings.mode === 'vpn';
+  $('btnDisconnect').disabled = S.settings.mode === 'off';
+  $('btnDpiOnly').textContent = S.settings.mode === 'dpi' ? 'Выключить DPI без VPN' : 'Включить DPI без VPN';
+  $('localDomainLink').href = S.localDomainUrl; $('localDomainLink').textContent = S.localDomainUrl;
+  $('tgLink').textContent = S.telegramLink;
+
+  if (document.activeElement !== $('directDomains')) $('directDomains').value = (S.settings.directDomains || []).join('\n');
+  $('youtubeDpi').checked = !!S.settings.youtubeDpi;
+  $('dpiEnabled').checked = !!S.settings.dpiEnabled;
+  $('selectedStrategy').textContent = S.settings.dpiStrategyName + ' (' + S.settings.dpiStrategy + ')';
+  $('telegramEnabled').checked = !!S.settings.telegramEnabled;
+  if (document.activeElement !== $('telegramPort')) $('telegramPort').value = S.settings.telegramPort;
+  if (document.activeElement !== $('localDomain')) $('localDomain').value = S.settings.localDomain;
+  if (document.activeElement !== $('lanIp')) $('lanIp').value = S.settings.lanIp;
+  if (document.activeElement !== $('localIp')) $('localIp').value = S.settings.localIp;
+
+  const profilesHtml = (S.profiles || []).map(p => `
+    <div class="item">
+      <input type="radio" name="profile" style="width:auto" ${p.id === S.settings.activeProfile ? 'checked' : ''} onchange="selectProfile(${p.id})">
+      <div class="meta"><div class="name">${esc(p.name)}</div><div class="subline">${esc(p.protocol)} · ${esc(p.address)}:${p.port}${p.sourceId ? ' · подписка #' + p.sourceId : ''}</div></div>
+      <button class="primary" onclick="connectProfile(${p.id})">${p.id === S.settings.activeProfile && S.settings.mode === 'vpn' ? 'Подключено' : 'Подключить'}</button>
+      <button class="danger" onclick="deleteProfile(${p.id})">✕</button>
+    </div>`).join('') || '<div class="muted small" style="margin-top:8px">Профилей пока нет.</div>';
+  $('profiles').innerHTML = profilesHtml;
+
+  const subsHtml = (S.subscriptions || []).map(s => `
+    <div class="item">
+      <div class="meta"><div class="name">${esc(s.name)}</div><div class="subline">${esc(s.url)}</div><div class="subline">${s.lastError ? 'ошибка: ' + esc(s.lastError) : (s.updatedAt ? 'обновлено ' + new Date(s.updatedAt * 1000).toLocaleString() : 'ещё не обновлялась')}</div></div>
+      <button onclick="refreshSubscription(${s.id})">Обновить</button>
+      <button class="danger" onclick="deleteSubscription(${s.id})">✕</button>
+    </div>`).join('') || '<div class="muted small" style="margin-top:8px">Подписок нет.</div>';
+  $('subscriptions').innerHTML = subsHtml;
+
+  const stratHtml = (S.strategies || []).map(s => {
+    const sel = S.settings.dpiStrategy === s.id;
+    const badge = s.latencyMs != null ? `<span class="badge ok">${s.latencyMs} мс</span>` : (s.available === false ? '<span class="badge err">не работает</span>' : '<span class="badge">—</span>');
+    return `<div class="item">
+      <input type="radio" name="strategy" style="width:auto" ${sel ? 'checked' : ''} onchange="selectStrategy('${esc(s.id)}')">
+      <div class="meta"><div class="name">${esc(s.name)}</div><div class="subline">${esc(s.args)}</div></div>
+      ${badge}
+    </div>`;
+  }).join('');
+  $('strategies').innerHTML = stratHtml || '<div class="muted small">Стратегий нет.</div>';
+}
+
+function profileName(id) {
+  const p = (S?.profiles || []).find(x => x.id === id);
+  return p ? p.name : 'не выбран';
+}
+
+async function act(fn, success) {
+  try { showError(''); const data = await fn(); if (data) S = data; render(); if (success) flash(success); }
+  catch (e) { if (e.message !== 'unauthorized') showError(e.message); }
+}
+function flash(text) { const el = $('runtimeError'); el.className = 'ok'; el.textContent = text; setTimeout(() => { if (el.textContent === text) { el.className = 'error'; el.textContent = ''; } }, 4000); }
+
+async function addProfile() {
+  const link = $('profileInput').value.trim();
+  if (!link) return showError('Вставьте ссылку профиля');
+  await act(() => api('/api/profiles', {method:'POST', body: JSON.stringify({link})}), 'Сервер добавлен');
+  $('profileInput').value = '';
+}
+function selectProfile(id) { act(() => api('/api/profiles/' + id + '/connect', {method:'POST', body:'{}'}), 'Профиль выбран'); }
+function connectProfile(id) { act(() => api('/api/profiles/' + id + '/connect', {method:'POST', body:'{}'}), 'Подключаю…'); }
+function deleteProfile(id) { if (confirm('Удалить профиль?')) act(() => api('/api/profiles/' + id, {method:'DELETE'}), 'Профиль удалён'); }
+function connectActive() { act(() => api('/api/connect', {method:'POST', body:'{}'}), 'Подключаю VPN…'); }
+function disconnect() { act(() => api('/api/disconnect', {method:'POST', body:'{}'}), 'Отключено'); }
+function toggleDpiOnly() {
+  const enable = S.settings.mode !== 'dpi';
+  act(() => api('/api/dpi-only', {method:'POST', body: JSON.stringify({enabled: enable})}), enable ? 'Запускаю DPI без VPN…' : 'DPI-режим выключен');
+}
+async function addSubscription() {
+  const url = $('subInput').value.trim();
+  if (!url) return showError('Введите URL подписки');
+  await act(() => api('/api/subscriptions', {method:'POST', body: JSON.stringify({url})}), 'Подписка добавлена');
+  $('subInput').value = '';
+}
+function refreshSubscription(id) { act(() => api('/api/subscriptions/' + id + '/refresh', {method:'POST', body:'{}'}), 'Подписка обновлена'); }
+function deleteSubscription(id) { if (confirm('Удалить подписку и её профили?')) act(() => api('/api/subscriptions/' + id, {method:'DELETE'}), 'Подписка удалена'); }
+
+async function saveSettings() {
+  const payload = {
+    directDomains: $('directDomains').value,
+    youtubeDpi: $('youtubeDpi').checked,
+    dpiEnabled: $('dpiEnabled').checked,
+    telegramEnabled: $('telegramEnabled').checked,
+    telegramPort: parseInt($('telegramPort').value || '1443', 10),
+    localDomain: $('localDomain').value.trim(),
+    lanIp: $('lanIp').value.trim(),
+    localIp: $('localIp').value.trim()
+  };
+  await act(() => api('/api/settings', {method:'POST', body: JSON.stringify(payload)}), 'Настройки сохранены');
+}
+async function saveTelegramSettings() {
+  await saveSettings();
+}
+function rotateSecret() { if (confirm('Сменить secret Telegram-прокси? Старая ссылка перестанет работать.')) act(() => api('/api/telegram', {method:'POST', body: JSON.stringify({rotate_secret:true})}), 'Secret изменён'); }
+
+async function refreshStrategies() {
+  $('btnRefreshStrategies').disabled = true; $('strategyStatus').textContent = 'Загружаю стратегии из Zaprett…';
+  await act(() => api('/api/strategies/refresh', {method:'POST', body:'{}'}), 'Список стратегий обновлён');
+  $('btnRefreshStrategies').disabled = false; $('strategyStatus').textContent = '';
+}
+async function autoStrategy() {
+  $('btnAutoStrategy').disabled = true; $('btnRefreshStrategies').disabled = true;
+  $('strategyStatus').textContent = 'Проверяю стратегии через YouTube (может занять до минуты)…';
+  try {
+    const data = await api('/api/strategies/auto', {method:'POST', body:'{}'});
+    S = data; render();
+    $('strategyStatus').textContent = data.bestStrategy ? ('Выбрана: ' + data.bestStrategy) : 'Ни одна стратегия не ответила';
+  } catch (e) { if (e.message !== 'unauthorized') showError(e.message); $('strategyStatus').textContent = ''; }
+  $('btnAutoStrategy').disabled = false; $('btnRefreshStrategies').disabled = false;
+}
+async function selectStrategy(id) {
+  await act(() => api('/api/strategies/select', {method:'POST', body: JSON.stringify({id})}), 'Стратегия выбрана');
+}
+
+async function loadLogs() {
+  try { const data = await api('/api/logs'); $('logs').textContent = (data.lines || []).slice(-150).join('\n'); } catch (e) {}
+}
+
+if (token) { load(); setInterval(() => { if (S) load(); }, 5000); }
+else showLogin();
+$('tokenInput').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+</script>
+</body>
+</html>

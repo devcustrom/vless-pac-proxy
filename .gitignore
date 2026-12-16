@@ -67,6 +67,7 @@ wireproxy.conf
 
 # Rust
 /target/
+/router/target/
 
 # Frontend
 web/node_modules/

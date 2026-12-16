@@ -21,6 +21,8 @@
 *.html text eol=lf
 *.css text eol=lf
 
+router/install/* text eol=lf
+
 # Windows scripts stay CRLF.
 *.bat text eol=crlf
 *.cmd text eol=crlf
