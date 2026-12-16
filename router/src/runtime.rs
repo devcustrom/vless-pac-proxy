@@ -491,25 +491,23 @@ async fn wait_tcp(child: &mut Child, host: &str, port: u16, timeout_ms: u64) -> 
 async fn cleanup_firewall(
     local_ip: &str,
     lan_if: &str,
-    gateway_active: bool,
+    _gateway_active: bool,
     nft_active: bool,
 ) {
-    if nft_active {
-        let _ = Command::new("nft")
-            .args(["delete", "table", "ip", "wpr"])
-            .output()
-            .await;
-    }
-    if gateway_active {
-        let _ = Command::new("ip")
-            .args(["rule", "del", "fwmark", "1", "table", "100"])
-            .output()
-            .await;
-        let _ = Command::new("ip")
-            .args(["route", "flush", "table", "100"])
-            .output()
-            .await;
-    }
+    let _ = Command::new("nft")
+        .args(["delete", "table", "ip", "wpr"])
+        .output()
+        .await;
+    // Older versions used TPROXY policy routing; always remove it.
+    let _ = Command::new("ip")
+        .args(["rule", "del", "fwmark", "1", "table", "100"])
+        .output()
+        .await;
+    let _ = Command::new("ip")
+        .args(["route", "flush", "table", "100"])
+        .output()
+        .await;
+    let _ = nft_active;
     if let (Ok(ip), false) = (local_ip.parse::<Ipv4Addr>(), lan_if.is_empty()) {
         let cidr = format!("{ip}/32");
         let iface = safe_ifname(lan_if);
@@ -533,35 +531,6 @@ async fn setup_firewall(
         .args(["-w", "net.ipv4.ip_forward=1"])
         .output()
         .await;
-    if gateway_active {
-        let _ = Command::new("ip")
-            .args(["rule", "del", "fwmark", "1", "table", "100"])
-            .output()
-            .await;
-        let rule = Command::new("ip")
-            .args(["rule", "add", "fwmark", "1", "table", "100"])
-            .output()
-            .await?;
-        if !rule.status.success() {
-            bail!("{}", String::from_utf8_lossy(&rule.stderr).trim());
-        }
-        let route = Command::new("ip")
-            .args([
-                "route",
-                "replace",
-                "local",
-                "0.0.0.0/0",
-                "dev",
-                "lo",
-                "table",
-                "100",
-            ])
-            .output()
-            .await?;
-        if !route.status.success() {
-            bail!("{}", String::from_utf8_lossy(&route.stderr).trim());
-        }
-    }
     let lan_if = safe_ifname(lan_if);
     let local_ip = local_ip
         .parse::<Ipv4Addr>()
@@ -584,6 +553,14 @@ async fn setup_firewall(
             "    iifname \"{lan_if}\" ip daddr {local_ip} tcp dport 80 redirect to :{TG_PAGE_PORT}\n"
         ));
     }
+    if gateway_active {
+        script.push_str(&format!(
+            "    iifname \"{lan_if}\" ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16 }} return\n"
+        ));
+        script.push_str(&format!(
+            "    iifname \"{lan_if}\" meta l4proto tcp redirect to :{TPROXY_PORT}\n"
+        ));
+    }
     script.push_str("  }\n");
     script.push_str("  chain prerouting {\n");
     script.push_str("    type filter hook prerouting priority filter; policy accept;\n");
@@ -593,9 +570,6 @@ async fn setup_firewall(
     if gateway_active {
         script.push_str(&format!(
             "    iifname \"{lan_if}\" udp dport 443 reject\n"
-        ));
-        script.push_str(&format!(
-            "    iifname \"{lan_if}\" meta l4proto tcp meta mark set 1 tproxy to :{TPROXY_PORT} accept\n"
         ));
     }
     script.push_str("  }\n}\n");

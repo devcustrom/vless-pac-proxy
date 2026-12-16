@@ -75,9 +75,6 @@ fn tproxy_inbounds() -> Value {
                 "network": "tcp",
                 "followRedirect": true
             },
-            "streamSettings": {
-                "sockopt": { "tproxy": "tproxy" }
-            },
             "sniffing": {
                 "enabled": true,
                 "destOverride": ["http", "tls", "quic"],
@@ -160,7 +157,7 @@ pub fn build_config(
         // so keep it scoped exactly like the VPN direct-domain policy.
         let byedpi_port = byedpi_port.unwrap_or(11081);
         let outbounds = vec![
-            direct_outbound(true),
+            direct_outbound(false),
             json!({
                 "tag": "byedpi",
                 "protocol": "socks",
