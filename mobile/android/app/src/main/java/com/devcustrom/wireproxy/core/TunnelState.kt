@@ -8,6 +8,7 @@ data class TunnelStatus(
     val running: Boolean = false,
     val message: String = "VPN выключен",
     val exitHint: String = "",
+    val mode: String = "",
 )
 
 object TunnelState {
@@ -18,8 +19,8 @@ object TunnelState {
         mutable.value = status
     }
 
-    fun running(message: String = "VPN включён") {
-        mutable.value = TunnelStatus(true, message)
+    fun running(message: String = "VPN включён", mode: String = "vpn") {
+        mutable.value = TunnelStatus(true, message, mode = mode)
     }
 
     fun stopped(message: String = "VPN выключен") {

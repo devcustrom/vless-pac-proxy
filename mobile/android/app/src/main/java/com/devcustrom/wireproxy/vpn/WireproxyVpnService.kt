@@ -57,6 +57,7 @@ class WireproxyVpnService : VpnService() {
             ACTION_START, ACTION_RESTART -> {
                 val restart = intent.action == ACTION_RESTART
                 val config = intent.getStringExtra(EXTRA_CONFIG)
+                val dpiOnly = intent.getBooleanExtra(EXTRA_DPI_ONLY, false)
                 if (config.isNullOrBlank()) {
                     TunnelState.error("Нет конфигурации VPN")
                     stopSelf()
@@ -64,29 +65,39 @@ class WireproxyVpnService : VpnService() {
                 }
                 startForeground(
                     NOTIFICATION_ID,
-                    notification(if (restart) "Перезапускаю VPN…" else "Подключаю VPN…"),
+                    notification(
+                        when {
+                            dpiOnly && restart -> "Перезапускаю DPI-обход…"
+                            dpiOnly -> "Включаю DPI-обход…"
+                            restart -> "Перезапускаю VPN…"
+                            else -> "Подключаю VPN…"
+                        },
+                    ),
                 )
                 // Xray/TProxy startup is blocking; the single-thread worker
                 // serializes start/stop/restart so a previous instance always
                 // releases its TUN and SOCKS port before the new one starts.
                 worker.launch {
-                    startTunnel(config)
+                    startTunnel(config, dpiOnly)
                 }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startTunnel(config: String) {
+    private fun startTunnel(config: String, dpiOnly: Boolean = false) {
         stopCore()
         closeTun()
         AppSettings.init(this)
 
-        val useByeDpi = AppSettings.dpiEnabled &&
+        val useByeDpi = if (dpiOnly) {
             ByeDpi.start(this, AppSettings.dpiMode)
+        } else {
+            AppSettings.dpiEnabled && ByeDpi.start(this, AppSettings.dpiMode)
+        }
         if (useByeDpi) {
             byedpiHeld = true
-        } else if (AppSettings.dpiEnabled) {
+        } else {
             Log.w(TAG, "ByeDPI not started: ${ByeDpi.lastError}")
         }
 
@@ -96,14 +107,20 @@ class WireproxyVpnService : VpnService() {
             return
         }
         val inboundPort = Ports.pickFree(SOCKS_PORT)
-        var probePort = Ports.pickFree(SOCKS_PORT + 1)
-        if (probePort == inboundPort) {
-            probePort = Ports.pickFree(inboundPort + 1)
+        val probeInbound = findInbound(json, "vpn-probe")
+        val activeProbePort = if (probeInbound != null) {
+            var probePort = Ports.pickFree(SOCKS_PORT + 1)
+            if (probePort == inboundPort) {
+                probePort = Ports.pickFree(inboundPort + 1)
+            }
+            probeInbound.put("port", probePort)
+            probePort
+        } else {
+            0
         }
         val inbounds = json.optJSONArray("inbounds")
         (findInbound(json, "tun-in") ?: inbounds?.optJSONObject(0))
             ?.put("port", inboundPort)
-        findInbound(json, "vpn-probe")?.put("port", probePort)
         val byedpiOutbound = findOutbound(json, "byedpi")
         if (byedpiOutbound != null) {
             if (useByeDpi) {
@@ -207,15 +224,26 @@ class WireproxyVpnService : VpnService() {
             cleanupAfterFailure()
             return
         }
-        VpnRuntime.set(probePort)
-        val note = when {
-            AppSettings.dpiEnabled && useByeDpi -> " + ByeDPI"
-            AppSettings.dpiEnabled -> " (ByeDPI не запустился)"
-            else -> ""
-        }
-        TunnelState.running("VPN включён$note")
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, notification("VPN включён$note"))
+        if (dpiOnly) {
+            VpnRuntime.clear()
+            val message = if (useByeDpi) {
+                "DPI-обход включён"
+            } else {
+                "DPI-обход включён (ByeDPI не запустился)"
+            }
+            TunnelState.running(message, mode = "dpi")
+            manager.notify(NOTIFICATION_ID, notification(message))
+        } else {
+            VpnRuntime.set(activeProbePort)
+            val note = when {
+                AppSettings.dpiEnabled && useByeDpi -> " + ByeDPI"
+                AppSettings.dpiEnabled -> " (ByeDPI не запустился)"
+                else -> ""
+            }
+            TunnelState.running("VPN включён$note", mode = "vpn")
+            manager.notify(NOTIFICATION_ID, notification("VPN включён$note"))
+        }
     }
 
     private fun findOutbound(config: JSONObject, tag: String): JSONObject? {
@@ -314,18 +342,21 @@ class WireproxyVpnService : VpnService() {
         private const val ACTION_STOP = "com.devcustrom.wireproxy.STOP_VPN"
         private const val ACTION_RESTART = "com.devcustrom.wireproxy.RESTART_VPN"
         private const val EXTRA_CONFIG = "config"
+        private const val EXTRA_DPI_ONLY = "dpi_only"
 
-        fun start(context: Context, config: String) {
+        fun start(context: Context, config: String, dpiOnly: Boolean = false) {
             val intent = Intent(context, WireproxyVpnService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_CONFIG, config)
+                .putExtra(EXTRA_DPI_ONLY, dpiOnly)
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun restart(context: Context, config: String) {
+        fun restart(context: Context, config: String, dpiOnly: Boolean = false) {
             val intent = Intent(context, WireproxyVpnService::class.java)
                 .setAction(ACTION_RESTART)
                 .putExtra(EXTRA_CONFIG, config)
+                .putExtra(EXTRA_DPI_ONLY, dpiOnly)
             ContextCompat.startForegroundService(context, intent)
         }
 

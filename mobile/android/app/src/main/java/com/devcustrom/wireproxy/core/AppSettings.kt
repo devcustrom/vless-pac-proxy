@@ -14,19 +14,25 @@ object AppSettings {
 
     var dpiEnabled by mutableStateOf(true)
         private set
-    var dpiMode by mutableStateOf("medium")
+    var dpiMode by mutableStateOf("strategy-yt-new-fix")
         private set
     var directDomains by mutableStateOf("")
         private set
     var excludedPackages by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    private val strategyId = Regex("^[A-Za-z0-9._-]{1,80}$")
+
     fun init(context: Context) {
         if (prefs != null) return
         prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val store = prefs ?: return
         dpiEnabled = store.getBoolean("dpi", true)
-        dpiMode = store.getString("dpi_mode", "medium") ?: "medium"
+        val storedMode = store.getString("dpi_mode", null)
+        dpiMode = when (storedMode) {
+            null, "medium" -> "strategy-yt-new-fix"
+            else -> storedMode.takeIf { strategyId.matches(it) } ?: "strategy-yt-new-fix"
+        }
         directDomains = store.getString("direct_domains", "") ?: ""
         excludedPackages = (store.getString("excluded_packages", "") ?: "")
             .split('\n')
@@ -41,7 +47,7 @@ object AppSettings {
     }
 
     fun updateDpiMode(mode: String) {
-        if (mode !in setOf("light", "medium", "aggressive")) return
+        if (!strategyId.matches(mode)) return
         dpiMode = mode
         persist()
     }

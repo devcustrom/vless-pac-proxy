@@ -33,7 +33,8 @@ object ByeDpi {
 
     /** Starts ByeDPI (or reuses it) and takes one reference. */
     @Synchronized
-    fun start(context: Context, mode: String = "medium"): Boolean {
+    fun start(context: Context, mode: String = "strategy-yt-new-fix"): Boolean {
+        DpiStrategyStore.init(context)
         if (running && activeMode == mode) {
             refs += 1
             return true
@@ -60,7 +61,7 @@ object ByeDpi {
             "--port", port.toString(),
             "-x", "0",
         )
-        args += strategy(mode)
+        args += DpiStrategyStore.argsFor(mode)
         return try {
             process = ProcessBuilder(args)
                 .redirectErrorStream(true)
@@ -122,20 +123,5 @@ object ByeDpi {
         }
         lastError = "ByeDPI не открыл порт"
         return false
-    }
-
-    private fun strategy(mode: String): List<String> = when (mode) {
-        "light" -> listOf("--disorder", "1")
-        "aggressive" -> listOf(
-            "--split", "1+s",
-            "--disorder", "3+s",
-            "--auto=torst",
-        )
-        // Zaprett's strategy-yt-new-fix (CiDPI short args): confirmed to
-        // bypass YouTube throttling on Android when run outside the VPN.
-        else -> listOf(
-            "-d1", "-s1+s", "-d3+s", "-s6+s", "-d9+s", "-s12+s",
-            "-d15+s", "-s20+s", "-d25+s", "-s30+s", "-d35+s", "-a1",
-        )
     }
 }

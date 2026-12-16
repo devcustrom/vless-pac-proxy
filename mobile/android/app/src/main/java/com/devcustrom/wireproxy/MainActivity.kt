@@ -16,6 +16,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.devcustrom.wireproxy.core.AppSettings
 import com.devcustrom.wireproxy.core.AutoRouteStore
+import com.devcustrom.wireproxy.core.DpiStrategyStore
 import com.devcustrom.wireproxy.core.ImportBus
 import com.devcustrom.wireproxy.core.ProfileStore
 import com.devcustrom.wireproxy.core.SubscriptionManager
@@ -50,6 +51,7 @@ class MainActivity : ComponentActivity() {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         AppSettings.init(this)
+        DpiStrategyStore.init(this)
         ProfileStore.init(this)
         AutoRouteStore.init(this)
         SubscriptionStore.init(this)

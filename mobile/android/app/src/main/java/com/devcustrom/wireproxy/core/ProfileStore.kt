@@ -22,6 +22,8 @@ data class Profile(
     val name: String,
     val outboundsJson: String,
     val latencyMs: Long? = null,
+    val checkedAt: Long? = null,
+    val lastError: String? = null,
     val sourceId: Long? = null,
 )
 
@@ -101,12 +103,24 @@ object ProfileStore {
         persist()
     }
 
-    fun setLatency(id: Long, latencyMs: Long?) {
+    fun setCheckResult(id: Long, latencyMs: Long?, error: String?) {
         val index = items.indexOfFirst { it.id == id }
         if (index >= 0) {
-            items[index] = items[index].copy(latencyMs = latencyMs)
+            items[index] = items[index].copy(
+                latencyMs = latencyMs,
+                checkedAt = System.currentTimeMillis(),
+                lastError = if (latencyMs == null) {
+                    error?.takeIf { it.isNotBlank() }?.take(300)
+                } else {
+                    null
+                },
+            )
             persist()
         }
+    }
+
+    fun setLatency(id: Long, latencyMs: Long?) {
+        setCheckResult(id, latencyMs, null)
     }
     private fun load() {
         val store = prefs ?: return
@@ -123,6 +137,16 @@ object ProfileStore {
                         outboundsJson = item.getString("outbounds"),
                         latencyMs = if (item.has("latency") && !item.isNull("latency")) {
                             item.getLong("latency")
+                        } else {
+                            null
+                        },
+                        checkedAt = if (item.has("checkedAt") && !item.isNull("checkedAt")) {
+                            item.getLong("checkedAt")
+                        } else {
+                            null
+                        },
+                        lastError = if (item.has("error") && !item.isNull("error")) {
+                            item.optString("error").takeIf { it.isNotBlank() }
                         } else {
                             null
                         },
@@ -149,6 +173,8 @@ object ProfileStore {
                     .put("name", item.name)
                     .put("outbounds", item.outboundsJson)
                     .put("latency", item.latencyMs ?: JSONObject.NULL)
+                    .put("checkedAt", item.checkedAt ?: JSONObject.NULL)
+                    .put("error", item.lastError ?: JSONObject.NULL)
                     .put("source", item.sourceId ?: JSONObject.NULL),
             )
         }

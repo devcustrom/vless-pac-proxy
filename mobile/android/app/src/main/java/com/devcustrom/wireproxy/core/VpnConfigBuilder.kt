@@ -338,6 +338,147 @@ object VpnConfigBuilder {
         return config.toString()
     }
 
+    /**
+     * DPI-only tunnel: no VPN profile/outbound is required. All TCP traffic
+     * goes through the local ByeDPI SOCKS proxy (Zaprett's model), DNS is
+     * resolved directly over DoH, QUIC is blocked and UDP goes direct.
+     */
+    fun buildDpiOnly(
+        socksPort: Int = 25346,
+        byedpiPort: Int = ByeDpi.PORT,
+    ): String {
+        val directOutbound = JSONObject()
+            .put("tag", "direct")
+            .put("protocol", "freedom")
+            .put("settings", JSONObject().put("domainStrategy", "UseIP"))
+            .put(
+                "streamSettings",
+                JSONObject().put(
+                    "finalmask",
+                    JSONObject().put(
+                        "tcp",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("type", "fragment")
+                                .put(
+                                    "settings",
+                                    JSONObject()
+                                        .put("packets", "tlshello")
+                                        .put("length", "100-200")
+                                        .put("delay", "10-20"),
+                                ),
+                        ),
+                    ),
+                ),
+            )
+        val byedpiOutbound = JSONObject()
+            .put("tag", "byedpi")
+            .put("protocol", "socks")
+            .put(
+                "settings",
+                JSONObject().put(
+                    "servers",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("address", "127.0.0.1")
+                            .put("port", byedpiPort),
+                    ),
+                ),
+            )
+        val outbounds = JSONArray()
+            .put(byedpiOutbound)
+            .put(directOutbound)
+            .put(JSONObject().put("tag", "dns-out").put("protocol", "dns"))
+            .put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
+
+        val dnsIps = JSONArray()
+            .put("1.1.1.1/32")
+            .put("8.8.8.8/32")
+        val privateIps = JSONArray()
+            .put("10.0.0.0/8")
+            .put("172.16.0.0/12")
+            .put("192.168.0.0/16")
+            .put("127.0.0.0/8")
+            .put("169.254.0.0/16")
+            .put("::1/128")
+            .put("fc00::/7")
+            .put("fe80::/10")
+        val rules = JSONArray()
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("port", 53)
+                    .put("outboundTag", "dns-out"),
+            )
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("ip", dnsIps)
+                    .put("outboundTag", "direct"),
+            )
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("ip", privateIps)
+                    .put("outboundTag", "direct"),
+            )
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("network", "udp")
+                    .put("port", 443)
+                    .put("outboundTag", "block"),
+            )
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("network", "udp")
+                    .put("outboundTag", "direct"),
+            )
+
+        val dnsServers = JSONArray()
+            .put(
+                JSONObject()
+                    .put("address", "https://1.1.1.1/dns-query")
+                    .put("skipFallback", false),
+            )
+            .put(
+                JSONObject()
+                    .put("address", "https://8.8.8.8/dns-query")
+                    .put("skipFallback", true),
+            )
+        return JSONObject()
+            .put("log", JSONObject().put("loglevel", "warning"))
+            .put(
+                "dns",
+                JSONObject()
+                    .put("servers", dnsServers)
+                    .put("queryStrategy", "UseIP"),
+            )
+            .put(
+                "inbounds",
+                JSONArray().put(
+                    JSONObject()
+                        .put("tag", "tun-in")
+                        .put("listen", "127.0.0.1")
+                        .put("port", socksPort)
+                        .put("protocol", "socks")
+                        .put(
+                            "settings",
+                            JSONObject().put("auth", "noauth").put("udp", true),
+                        ),
+                ),
+            )
+            .put("outbounds", outbounds)
+            .put(
+                "routing",
+                JSONObject()
+                    .put("domainStrategy", "AsIs")
+                    .put("rules", rules),
+            )
+            .toString()
+    }
+
     private fun ruleDomain(raw: String): String {
         val value = raw.trim().lowercase()
         return if (value.startsWith("domain:") || value.startsWith("full:")) {

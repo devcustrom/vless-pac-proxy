@@ -74,6 +74,8 @@ import com.devcustrom.wireproxy.BuildConfig
 import com.devcustrom.wireproxy.core.AppSettings
 import com.devcustrom.wireproxy.core.AutoRouteChecker
 import com.devcustrom.wireproxy.core.AutoRouteStore
+import com.devcustrom.wireproxy.core.ByeDpiStrategyTester
+import com.devcustrom.wireproxy.core.DpiStrategyStore
 import com.devcustrom.wireproxy.core.ImportBus
 import com.devcustrom.wireproxy.core.Profile
 import com.devcustrom.wireproxy.core.ProfileStore
@@ -91,8 +93,10 @@ import com.devcustrom.wireproxy.telegram.TelegramState
 import com.devcustrom.wireproxy.telegram.TelegramStatus
 import com.devcustrom.wireproxy.vpn.WireproxyVpnService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import android.content.Intent
@@ -108,6 +112,35 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 private fun probeCodeText(code: String): String =
     if (code == "000") "нет ответа" else code
 
+private fun profileStatusText(profile: Profile): String = when {
+    profile.latencyMs != null -> "${profile.latencyMs} мс"
+    profile.checkedAt != null -> "отбракован"
+    else -> "не проверен"
+}
+
+private data class ProfileCheckStats(
+    val total: Int,
+    val checked: Int,
+    val working: Int,
+    val rejected: Int,
+    val bestMs: Long?,
+)
+
+private fun profileCheckStats(profiles: List<Profile>): ProfileCheckStats {
+    val checked = profiles.count { it.latencyMs != null || it.checkedAt != null }
+    val working = profiles.count { it.latencyMs != null }
+    val rejected = profiles.count { it.checkedAt != null && it.latencyMs == null }
+    val bestMs = profiles.mapNotNull { it.latencyMs }.minOrNull()
+    return ProfileCheckStats(profiles.size, checked, working, rejected, bestMs)
+}
+
+private fun profileCheckStatsText(stats: ProfileCheckStats): String {
+    if (stats.checked == 0) return "проверок ещё не было"
+    val best = stats.bestMs?.let { " · лучший $it мс" } ?: ""
+    return "проверено ${stats.checked}/${stats.total} · рабочих ${stats.working} · " +
+        "отбраковано ${stats.rejected}$best"
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WireproxyApp(
@@ -118,6 +151,7 @@ fun WireproxyApp(
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
     var checking by remember { mutableStateOf(false) }
+    var checkTarget by remember { mutableStateOf<String?>(null) }
     var checkDone by remember { mutableStateOf(0) }
     var checkTotal by remember { mutableStateOf(0) }
     var importingPreset by remember { mutableStateOf(false) }
@@ -249,11 +283,17 @@ fun WireproxyApp(
         }
     }
 
-    fun testProfiles(profiles: List<Profile> = ProfileStore.items.toList()) {
-        if (tunnel.running) {
-            toast("Сначала остановите VPN")
-            return
-        }
+    fun buildVpnConfig(profile: Profile): String = VpnConfigBuilder.build(
+        outbounds = JSONArray(profile.outboundsJson),
+        dpi = AppSettings.dpiEnabled,
+        directDomains = AppSettings.directDomainList(),
+        autoRoutes = AutoRouteStore.routeMap(),
+    )
+
+    fun testProfiles(
+        profiles: List<Profile> = ProfileStore.items.toList(),
+        target: String = "all",
+    ) {
         if (autoChecking) {
             toast("Дождитесь окончания проверки авто-маршрутов")
             return
@@ -267,11 +307,27 @@ fun WireproxyApp(
             toast("Нет профилей для проверки")
             return
         }
+        val wasRunning = tunnel.running
+        val wasMode = tunnel.mode
         checkDone = 0
         checkTotal = snapshot.size
+        checkTarget = target
         checking = true
         scope.launch {
+            var paused = false
             try {
+                if (wasRunning) {
+                    toast("Проверяю профили, VPN временно отключаю…")
+                    WireproxyVpnService.stop(context)
+                    withTimeoutOrNull(8000) {
+                        while (TunnelState.status.value.running) delay(100)
+                    }
+                    paused = !TunnelState.status.value.running
+                    if (!paused) {
+                        toast("Не удалось приостановить VPN для проверки")
+                        return@launch
+                    }
+                }
                 val configs = snapshot.map { profile ->
                     JSONObject()
                         .put("outbounds", JSONArray(profile.outboundsJson))
@@ -290,7 +346,12 @@ fun WireproxyApp(
                 snapshot.forEachIndexed { index, profile ->
                     val result = results.getOrNull(index)
                     val ms = result?.takeIf { it.success }?.delayMs
-                    ProfileStore.setLatency(profile.id, ms)
+                    val error = if (ms == null) {
+                        result?.error?.takeIf { it.isNotBlank() } ?: "нет ответа"
+                    } else {
+                        null
+                    }
+                    ProfileStore.setCheckResult(profile.id, ms, error)
                     if (ms != null && ms < bestMs) {
                         bestMs = ms
                         bestId = profile.id
@@ -298,21 +359,44 @@ fun WireproxyApp(
                 }
                 bestId?.let { ProfileStore.select(it) }
                 val working = results.count { it.success }
+                val rejected = snapshot.size - working
                 if (bestId == null) {
                     val firstError = results.firstOrNull { !it.success }?.error.orEmpty()
                     toast(
-                        "Ни один профиль не ответил" +
-                            if (firstError.isNotBlank()) ": $firstError" else "",
+                        "Рабочих: 0, отбраковано: $rejected" +
+                            if (firstError.isNotBlank()) " · $firstError" else "",
                     )
                 } else {
-                    toast("Лучший профиль выбран: $working из ${snapshot.size}, $bestMs мс")
+                    toast(
+                        "Лучший профиль выбран: $working из ${snapshot.size}, $bestMs мс " +
+                            "(отбраковано: $rejected)",
+                    )
                 }
             } catch (error: Throwable) {
                 toast(error.message ?: "Не удалось проверить профили")
             } finally {
                 checking = false
+                checkTarget = null
                 checkDone = 0
                 checkTotal = 0
+                if (paused) {
+                    if (wasMode == "dpi") {
+                        runCatching {
+                            WireproxyVpnService.start(
+                                context,
+                                VpnConfigBuilder.buildDpiOnly(),
+                                dpiOnly = true,
+                            )
+                        }
+                    } else {
+                        val profile = ProfileStore.active
+                        if (profile != null) {
+                            runCatching {
+                                WireproxyVpnService.start(context, buildVpnConfig(profile))
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -336,20 +420,17 @@ fun WireproxyApp(
         }
     }
 
-    fun buildVpnConfig(profile: Profile): String = VpnConfigBuilder.build(
-        outbounds = JSONArray(profile.outboundsJson),
-        dpi = AppSettings.dpiEnabled,
-        directDomains = AppSettings.directDomainList(),
-        autoRoutes = AutoRouteStore.routeMap(),
-    )
-
     fun toggleVpn() {
-        if (tunnel.running) {
+        if (tunnel.running && tunnel.mode == "vpn") {
             WireproxyVpnService.stop(context)
             return
         }
         if (autoChecking) {
             toast("Проверяю авто-маршруты, подождите…")
+            return
+        }
+        if (checking) {
+            toast("Проверяю профили, подождите…")
             return
         }
         val profile = ProfileStore.active
@@ -363,17 +444,66 @@ fun WireproxyApp(
             toast("Подтвердите разрешение VPN и нажмите ещё раз")
             return
         }
+        val switching = tunnel.running && tunnel.mode == "dpi"
         runCatching {
             WireproxyVpnService.start(context, buildVpnConfig(profile))
         }.onSuccess {
-            toast("Подключаю ${profile.name}…")
+            toast(
+                if (switching) "Переключаю на VPN: ${profile.name}…"
+                else "Подключаю ${profile.name}…",
+            )
         }.onFailure {
             toast(it.message ?: "Не удалось запустить VPN")
         }
     }
 
-    fun restartVpnForSettings(): Boolean {
+    fun toggleDpiOnly() {
+        if (tunnel.running && tunnel.mode == "dpi") {
+            WireproxyVpnService.stop(context)
+            toast("Выключаю DPI-обход")
+            return
+        }
+        if (autoChecking) {
+            toast("Проверяю авто-маршруты, подождите…")
+            return
+        }
+        if (checking) {
+            toast("Проверяю профили, подождите…")
+            return
+        }
+        if (!vpnPermissionGranted) {
+            onRequestVpnPermission()
+            toast("Подтвердите разрешение VPN (локальный туннель) и нажмите ещё раз")
+            return
+        }
+        if (!AppSettings.dpiEnabled) AppSettings.updateDpi(true)
+        val switching = tunnel.running && tunnel.mode == "vpn"
+        runCatching {
+            WireproxyVpnService.start(
+                context,
+                VpnConfigBuilder.buildDpiOnly(),
+                dpiOnly = true,
+            )
+        }.onSuccess {
+            toast(
+                if (switching) "Переключаю на DPI-обход без VPN…"
+                else "Запускаю DPI-обход без VPN…",
+            )
+        }.onFailure {
+            toast(it.message ?: "Не удалось запустить DPI-обход")
+        }
+    }
+
+    fun restartTunnelForSettings(): Boolean {
         if (!tunnel.running) return false
+        if (tunnel.mode == "dpi") {
+            WireproxyVpnService.restart(
+                context,
+                VpnConfigBuilder.buildDpiOnly(),
+                dpiOnly = true,
+            )
+            return true
+        }
         val profile = ProfileStore.active
         if (profile == null) {
             toast("Активный VPN-профиль не выбран")
@@ -385,6 +515,10 @@ fun WireproxyApp(
 
     fun checkAutoRoutes() {
         if (autoChecking) return
+        if (tunnel.running && tunnel.mode == "dpi") {
+            toast("Авто-маршруты требуют VPN-профиль: выключите DPI-обход или включите VPN")
+            return
+        }
         val profile = ProfileStore.active
         if (profile == null) {
             toast("Сначала импортируйте VPN-профиль")
@@ -407,7 +541,7 @@ fun WireproxyApp(
                     autoTotal = total
                 }
                 val changed = before != AutoRouteStore.routeMap()
-                val restarted = changed && restartVpnForSettings()
+                val restarted = changed && restartTunnelForSettings()
                 val direct = AutoRouteStore.decisions.values.count { it.route == "direct" }
                 toast(
                     "Авто-маршруты: $checked доменов, напрямую $direct" +
@@ -424,7 +558,11 @@ fun WireproxyApp(
     }
 
     LaunchedEffect(Unit) {
+        scope.launch {
+            runCatching { DpiStrategyStore.refreshIfStale(context) }
+        }
         if (!autoChecking &&
+            !(tunnel.running && tunnel.mode == "dpi") &&
             ProfileStore.active != null &&
             AutoRouteStore.domains().isNotEmpty() &&
             AutoRouteStore.hasStale()
@@ -446,16 +584,26 @@ fun WireproxyApp(
 
     fun setDpi(enabled: Boolean) {
         AppSettings.updateDpi(enabled)
-        val vpnRestarted = restartVpnForSettings()
+        val wasDpiOnly = tunnel.running && tunnel.mode == "dpi"
+        if (!enabled && wasDpiOnly) {
+            WireproxyVpnService.stop(context)
+            toast("DPI-обход выключен")
+        } else {
+            val restarted = restartTunnelForSettings()
+            if (restarted) {
+                toast("Перезапускаю туннель с обходом DPI: ${if (enabled) "вкл" else "выкл"}")
+            }
+        }
         restartTelegramForDpi()
-        if (vpnRestarted) toast("Перезапускаю VPN с обходом DPI: ${if (enabled) "вкл" else "выкл"}")
     }
 
     fun setDpiMode(mode: String) {
         AppSettings.updateDpiMode(mode)
-        val vpnRestarted = restartVpnForSettings()
+        val restarted = restartTunnelForSettings()
         restartTelegramForDpi()
-        if (vpnRestarted) toast("Перезапускаю VPN со стратегией ByeDPI: $mode")
+        if (restarted) {
+            toast("Перезапускаю туннель со стратегией ByeDPI: ${DpiStrategyStore.nameFor(mode)}")
+        }
     }
 
     fun addYoutubeDpiPreset() {
@@ -472,29 +620,40 @@ fun WireproxyApp(
         AppSettings.updateDirectDomains(existing.joinToString("\n"))
         val dpiWas = AppSettings.dpiEnabled
         if (!dpiWas) AppSettings.updateDpi(true)
-        val modeChanged = AppSettings.dpiMode != "medium"
-        if (modeChanged) AppSettings.updateDpiMode("medium")
-        if (telegram.running && (!dpiWas || modeChanged)) restartTelegramForDpi()
+        if (telegram.running && !dpiWas) restartTelegramForDpi()
         if (tunnel.running) {
-            if (!restartVpnForSettings()) return
-            toast("YouTube: добавлено $added доменов, ByeDPI yt-new-fix, перезапускаю VPN…")
+            if (!restartTunnelForSettings()) return
+            toast(
+                "YouTube: добавлено $added доменов, стратегия " +
+                    "${DpiStrategyStore.nameFor(AppSettings.dpiMode)}, перезапускаю туннель…",
+            )
         } else {
-            val profile = ProfileStore.active
-            if (profile == null) {
-                toast("YouTube через DPI сохранён, но нет активного VPN-профиля")
-                return
-            }
             if (!vpnPermissionGranted) {
                 onRequestVpnPermission()
                 toast("Подтвердите разрешение VPN и нажмите «YouTube через DPI» ещё раз")
                 return
             }
-            runCatching {
-                WireproxyVpnService.start(context, buildVpnConfig(profile))
-            }.onSuccess {
-                toast("YouTube через DPI: добавлено $added доменов, запускаю VPN…")
-            }.onFailure {
-                toast(it.message ?: "Не удалось запустить VPN")
+            val profile = ProfileStore.active
+            if (profile != null) {
+                runCatching {
+                    WireproxyVpnService.start(context, buildVpnConfig(profile))
+                }.onSuccess {
+                    toast("YouTube через DPI: добавлено $added доменов, запускаю VPN…")
+                }.onFailure {
+                    toast(it.message ?: "Не удалось запустить VPN")
+                }
+            } else {
+                runCatching {
+                    WireproxyVpnService.start(
+                        context,
+                        VpnConfigBuilder.buildDpiOnly(),
+                        dpiOnly = true,
+                    )
+                }.onSuccess {
+                    toast("YouTube через DPI: добавлено $added доменов, запускаю DPI-обход без VPN…")
+                }.onFailure {
+                    toast(it.message ?: "Не удалось запустить DPI-обход")
+                }
             }
         }
     }
@@ -580,6 +739,7 @@ fun WireproxyApp(
                         scope.launch { snackbar.showSnackbar("Xray: ${XrayBridge.version()}") }
                     },
                     onToggleVpn = ::toggleVpn,
+                    onToggleDpiOnly = ::toggleDpiOnly,
                     onToggleTelegram = ::toggleTelegram,
                     onYoutubeDpi = ::addYoutubeDpiPreset,
                     onOpenTelegram = { openTelegram(telegram.link) },
@@ -590,13 +750,26 @@ fun WireproxyApp(
                     onSubscription = ::importSubscription,
                     onRefreshSubscription = ::refreshSubscription,
                     onRemoveSubscription = ::removeSubscription,
-                    onTestAll = { testProfiles() },
+                    onTestAll = { testProfiles(target = "all") },
                     onTestSubscription = { id ->
-                        testProfiles(ProfileStore.items.filter { it.sourceId == id })
+                        testProfiles(
+                            ProfileStore.items.filter { it.sourceId == id },
+                            target = "sub:$id",
+                        )
+                    },
+                    onTestManual = {
+                        val sourceIds = SubscriptionStore.items.map { it.id }.toSet()
+                        testProfiles(
+                            ProfileStore.items.filter {
+                                it.sourceId == null || it.sourceId !in sourceIds
+                            },
+                            target = "manual",
+                        )
                     },
                     onImportPreset = ::importPreset,
                     importingPreset = importingPreset,
                     checking = checking,
+                    checkTarget = checkTarget,
                     checkDone = checkDone,
                     checkTotal = checkTotal,
                 )
@@ -605,6 +778,8 @@ fun WireproxyApp(
                     onDpi = ::setDpi,
                     onDpiMode = ::setDpiMode,
                     onYoutubeDpi = ::addYoutubeDpiPreset,
+                    dpiOnlyRunning = tunnel.running && tunnel.mode == "dpi",
+                    onToggleDpiOnly = ::toggleDpiOnly,
                     autoChecking = autoChecking,
                     autoDone = autoDone,
                     autoTotal = autoTotal,
@@ -625,11 +800,14 @@ private fun HomeScreen(
     profileName: String?,
     onCheckXray: () -> Unit,
     onToggleVpn: () -> Unit,
+    onToggleDpiOnly: () -> Unit,
     onToggleTelegram: () -> Unit,
     onYoutubeDpi: () -> Unit,
     onOpenTelegram: () -> Unit,
     onCopyTelegramLink: () -> Unit,
 ) {
+    val vpnActive = tunnel.running && tunnel.mode != "dpi"
+    val dpiOnlyActive = tunnel.running && tunnel.mode == "dpi"
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
@@ -651,11 +829,11 @@ private fun HomeScreen(
                 Spacer(Modifier.size(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (tunnel.running) "VPN включён" else "VPN выключен",
+                        if (vpnActive) "VPN включён" else "VPN выключен",
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Text(
-                        if (tunnel.running) tunnel.message
+                        if (vpnActive || dpiOnlyActive) tunnel.message
                         else "Весь трафик телефона пойдёт через выбранный профиль",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -684,7 +862,7 @@ private fun HomeScreen(
                 Icon(Icons.Default.PowerSettingsNew, contentDescription = null)
                 Spacer(Modifier.size(10.dp))
                 Text(
-                    if (tunnel.running) "Отключить VPN" else "Подключить VPN",
+                    if (vpnActive) "Отключить VPN" else "Подключить VPN",
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
@@ -704,6 +882,7 @@ private fun HomeScreen(
                     val directCount = AppSettings.directDomainList().size
                     Text(
                         when {
+                            dpiOnlyActive -> "DPI-обход без VPN включён · весь TCP через ByeDPI"
                             !dpiEnabled -> "Выключен"
                             directCount > 0 ->
                                 "VPN: TLS-фрагмент для $directCount доменов напрямую · Telegram: ByeDPI"
@@ -716,6 +895,11 @@ private fun HomeScreen(
                 }
                 Switch(checked = dpiEnabled, onCheckedChange = onDpi)
             }
+            Text(
+                "Стратегия ByeDPI: ${DpiStrategyStore.nameFor(AppSettings.dpiMode)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Button(
                 onClick = onYoutubeDpi,
                 modifier = Modifier.fillMaxWidth(),
@@ -723,6 +907,22 @@ private fun HomeScreen(
             ) {
                 Text("YouTube через DPI")
             }
+            Button(
+                onClick = onToggleDpiOnly,
+                modifier = Modifier.fillMaxWidth(),
+                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
+            ) {
+                Text(
+                    if (dpiOnlyActive) "Выключить DPI без VPN"
+                    else "Включить DPI без VPN",
+                )
+            }
+            Text(
+                "DPI без VPN работает без профиля: весь TCP идёт через ByeDPI, " +
+                    "DNS напрямую, QUIC блокируется.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 
@@ -854,14 +1054,17 @@ private fun ProfilesScreen(
     onRemoveSubscription: (Long) -> Unit,
     onTestAll: () -> Unit,
     onTestSubscription: (Long) -> Unit,
+    onTestManual: () -> Unit,
     onImportPreset: (String) -> Unit,
     importingPreset: Boolean,
     checking: Boolean,
+    checkTarget: String?,
     checkDone: Int,
     checkTotal: Int,
 ) {
     var link by rememberSaveable { mutableStateOf("") }
     var subscription by rememberSaveable { mutableStateOf("") }
+    val allChecking = checking && checkTarget == "all"
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Профили", style = MaterialTheme.typography.titleLarge)
@@ -932,14 +1135,14 @@ private fun ProfilesScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    if (checking) {
+                    if (allChecking) {
                         if (checkTotal > 0) "Проверяю… $checkDone из $checkTotal" else "Проверяю…"
                     } else {
                         "Проверить все и выбрать лучший"
                     },
                 )
             }
-            if (checking && checkTotal > 0) {
+            if (allChecking && checkTotal > 0) {
                 LinearProgressIndicator(
                     progress = { checkDone.toFloat() / checkTotal.toFloat() },
                     modifier = Modifier.fillMaxWidth(),
@@ -974,6 +1177,8 @@ private fun ProfilesScreen(
         var showAll by rememberSaveable("all-${subscription.id}") {
             mutableStateOf(false)
         }
+        val subStats = profileCheckStats(subProfiles)
+        val subChecking = checking && checkTarget == "sub:${subscription.id}"
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
                 Row(
@@ -1010,14 +1215,24 @@ private fun ProfilesScreen(
                         )
                         active?.let { profile ->
                             Text(
-                                "Выбран: ${profile.name} · " +
-                                    (profile.latencyMs?.let { "$it мс" } ?: "не проверен"),
+                                "Выбран: ${profile.name} · ${profileStatusText(profile)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Text(
+                            profileCheckStatsText(subStats),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (subStats.checked > 0 && subStats.working == 0) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     Icon(
                         if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
@@ -1038,7 +1253,7 @@ private fun ProfilesScreen(
                         enabled = !checking && subProfiles.isNotEmpty(),
                     ) {
                         Text(
-                            if (checking) {
+                            if (subChecking) {
                                 if (checkTotal > 0) {
                                     "Проверяю… $checkDone/$checkTotal"
                                 } else {
@@ -1053,6 +1268,20 @@ private fun ProfilesScreen(
                     IconButton(onClick = { onRemoveSubscription(subscription.id) }) {
                         Icon(Icons.Default.Delete, contentDescription = "Удалить подписку")
                     }
+                }
+                if (subChecking && checkTotal > 0) {
+                    LinearProgressIndicator(
+                        progress = { checkDone.toFloat() / checkTotal.toFloat() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp),
+                    )
+                    Text(
+                        "Проверено $checkDone из $checkTotal",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    )
                 }
                 if (subProfiles.isEmpty()) {
                     Text(
@@ -1085,6 +1314,8 @@ private fun ProfilesScreen(
 
     if (manualProfiles.isNotEmpty()) {
         val manualActive = manualProfiles.firstOrNull { it.id == ProfileStore.activeId }
+        val manualStats = profileCheckStats(manualProfiles)
+        val manualChecking = checking && checkTarget == "manual"
         var manualExpanded by rememberSaveable("manual-expanded") { mutableStateOf(true) }
         var manualShowAll by rememberSaveable("manual-all") { mutableStateOf(false) }
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -1105,18 +1336,63 @@ private fun ProfilesScreen(
                         )
                         manualActive?.let { profile ->
                             Text(
-                                "Выбран: ${profile.name} · " +
-                                    (profile.latencyMs?.let { "$it мс" } ?: "не проверен"),
+                                "Выбран: ${profile.name} · ${profileStatusText(profile)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Text(
+                            profileCheckStatsText(manualStats),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (manualStats.checked > 0 && manualStats.working == 0) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     Icon(
                         if (manualExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                         contentDescription = if (manualExpanded) "Свернуть" else "Развернуть",
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onTestManual,
+                        enabled = !checking && manualProfiles.isNotEmpty(),
+                    ) {
+                        Text(
+                            if (manualChecking) {
+                                if (checkTotal > 0) {
+                                    "Проверяю… $checkDone/$checkTotal"
+                                } else {
+                                    "Проверяю…"
+                                }
+                            } else {
+                                "Проверить"
+                            },
+                        )
+                    }
+                }
+                if (manualChecking && checkTotal > 0) {
+                    LinearProgressIndicator(
+                        progress = { checkDone.toFloat() / checkTotal.toFloat() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp),
+                    )
+                    Text(
+                        "Проверено $checkDone из $checkTotal",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp),
                     )
                 }
                 if (manualExpanded) {
@@ -1153,6 +1429,7 @@ private fun ProfilesScreen(
 @Composable
 private fun ProfileRow(profile: Profile) {
     val latency = profile.latencyMs
+    val rejected = profile.checkedAt != null && latency == null
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1163,31 +1440,44 @@ private fun ProfileRow(profile: Profile) {
             selected = ProfileStore.activeId == profile.id,
             onClick = { ProfileStore.select(profile.id) },
         )
-        Text(
-            profile.name,
-            modifier = Modifier.weight(1f),
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.size(6.dp))
-        Text(
-            latency?.let { "$it мс" } ?: "—",
-            style = MaterialTheme.typography.labelSmall,
-            color = if (latency != null) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            modifier = Modifier
-                .background(
-                    if (latency != null) {
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
-                    RoundedCornerShape(6.dp),
+        Column(Modifier.weight(1f)) {
+            Text(
+                profile.name,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (rejected) {
+                Text(
+                    profile.lastError?.takeIf { it.isNotBlank() } ?: "проверка не прошла",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+        Spacer(Modifier.size(6.dp))
+        val badgeColor = when {
+            latency != null -> MaterialTheme.colorScheme.primary
+            rejected -> MaterialTheme.colorScheme.error
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        val badgeBackground = when {
+            latency != null -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+            rejected -> MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+            else -> MaterialTheme.colorScheme.surfaceVariant
+        }
+        Text(
+            when {
+                latency != null -> "$latency мс"
+                rejected -> "отбракован"
+                else -> "—"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = badgeColor,
+            modifier = Modifier
+                .background(badgeBackground, RoundedCornerShape(6.dp))
                 .padding(horizontal = 6.dp, vertical = 2.dp),
         )
         IconButton(onClick = { ProfileStore.remove(profile.id) }) {
@@ -1202,6 +1492,8 @@ private fun SettingsScreen(
     onDpi: (Boolean) -> Unit,
     onDpiMode: (String) -> Unit,
     onYoutubeDpi: () -> Unit,
+    dpiOnlyRunning: Boolean,
+    onToggleDpiOnly: () -> Unit,
     autoChecking: Boolean,
     autoDone: Int,
     autoTotal: Int,
@@ -1211,9 +1503,62 @@ private fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val update by UpdateManager.state.collectAsState()
     var showApps by remember { mutableStateOf(false) }
+    var strategyRefreshing by remember { mutableStateOf(false) }
+    var strategyTesting by remember { mutableStateOf(false) }
+    var strategyStatus by remember { mutableStateOf("") }
     val autoDomains = AutoRouteStore.domains()
+    val strategies = DpiStrategyStore.items
     fun toast(text: String) {
         android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_LONG).show()
+    }
+    fun refreshStrategies() {
+        if (strategyRefreshing || strategyTesting) return
+        strategyRefreshing = true
+        strategyStatus = "Обновляю список стратегий из Zaprett…"
+        scope.launch {
+            try {
+                val count = DpiStrategyStore.refresh(context)
+                toast("Загружено стратегий: $count")
+            } catch (error: Throwable) {
+                toast("Не удалось обновить стратегии: ${error.message}")
+            } finally {
+                strategyRefreshing = false
+                strategyStatus = ""
+            }
+        }
+    }
+    fun autoSelectStrategy() {
+        if (strategyRefreshing || strategyTesting) return
+        scope.launch {
+            strategyRefreshing = true
+            strategyStatus = "Обновляю список стратегий из Zaprett…"
+            runCatching { DpiStrategyStore.refresh(context) }
+                .onFailure { toast("Список не обновился: ${it.message}") }
+            strategyRefreshing = false
+            if (DpiStrategyStore.items.isEmpty()) {
+                strategyStatus = ""
+                toast("Нет стратегий для проверки")
+                return@launch
+            }
+            strategyTesting = true
+            strategyStatus = "Проверяю стратегии…"
+            try {
+                val best = ByeDpiStrategyTester.testAll(context) { done, total, id ->
+                    strategyStatus = "Проверяю $done из $total: $id"
+                }
+                if (best != null) {
+                    onDpiMode(best)
+                    toast("Выбрана стратегия: ${DpiStrategyStore.nameFor(best)}")
+                } else {
+                    toast("Ни одна стратегия не ответила на YouTube")
+                }
+            } catch (error: Throwable) {
+                toast(error.message ?: "Не удалось подобрать стратегию")
+            } finally {
+                strategyTesting = false
+                strategyStatus = ""
+            }
+        }
     }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1311,20 +1656,117 @@ private fun SettingsScreen(
                 )
             }
             Text("Стратегия ByeDPI", fontWeight = FontWeight.Medium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    "light" to "Лёгкая",
-                    "medium" to "Средняя",
-                    "aggressive" to "Агрессивная",
-                ).forEach { (id, label) ->
-                    FilterChip(
-                        selected = AppSettings.dpiMode == id,
-                        onClick = { onDpiMode(id) },
-                        enabled = dpiEnabled,
-                        label = { Text(label) },
+            Text(
+                "Выбрана: ${DpiStrategyStore.nameFor(AppSettings.dpiMode)} · " +
+                    "стратегий: ${strategies.size}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = ::autoSelectStrategy,
+                    enabled = !strategyRefreshing && !strategyTesting && dpiEnabled,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (strategyTesting) "Подбираю…" else "Подобрать лучшую")
+                }
+                Button(
+                    onClick = ::refreshStrategies,
+                    enabled = !strategyRefreshing && !strategyTesting,
+                    modifier = Modifier.weight(1f),
+                    colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
+                ) {
+                    Text(if (strategyRefreshing) "Обновляю…" else "Обновить")
+                }
+            }
+            if (strategyStatus.isNotBlank()) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Text(
+                    strategyStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            strategies.forEach { strategy ->
+                val selected = AppSettings.dpiMode == strategy.id
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !strategyTesting && !strategyRefreshing) {
+                            onDpiMode(strategy.id)
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(
+                        selected = selected,
+                        onClick = {
+                            if (!strategyTesting && !strategyRefreshing) onDpiMode(strategy.id)
+                        },
+                        enabled = !strategyTesting && !strategyRefreshing,
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            strategy.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            strategy.args,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val latency = strategy.latencyMs
+                    val failed = strategy.available == false
+                    val badgeColor = when {
+                        latency != null -> MaterialTheme.colorScheme.primary
+                        failed -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val badgeBg = when {
+                        latency != null -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        failed -> MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
+                    Text(
+                        when {
+                            latency != null -> "$latency мс"
+                            failed -> "не работает"
+                            else -> "—"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor,
+                        modifier = Modifier
+                            .background(badgeBg, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
             }
+            Button(
+                onClick = onToggleDpiOnly,
+                modifier = Modifier.fillMaxWidth(),
+                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
+            ) {
+                Text(
+                    if (dpiOnlyRunning) "Выключить DPI без VPN"
+                    else "Включить DPI без VPN",
+                )
+            }
+            Text(
+                "DPI без VPN не требует VPN-профиля: весь TCP идёт через ByeDPI, " +
+                    "DNS резолвится напрямую, QUIC блокируется.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Text("Домены напрямую", fontWeight = FontWeight.Medium)
             OutlinedTextField(
                 value = AppSettings.directDomains,
