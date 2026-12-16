@@ -8,6 +8,7 @@ VERSION="$1"
 BIN="$2"
 OUT="$3"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+AR_BIN="${AR:-ar}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT"
@@ -54,7 +55,7 @@ printf '2.0\n' > "$IPK/debian-binary"
 rm -f "$OUT/wireproxy-router_${VERSION}_aarch64_generic.ipk"
 (
   cd "$IPK"
-  ar r "$OUT/wireproxy-router_${VERSION}_aarch64_generic.ipk" \
+  "$AR_BIN" r "$OUT/wireproxy-router_${VERSION}_aarch64_generic.ipk" \
     debian-binary control.tar.gz data.tar.gz
 )
 ls -lh "$OUT"/wireproxy-router*
