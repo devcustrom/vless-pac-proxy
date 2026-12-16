@@ -87,7 +87,7 @@ pub struct Settings {
     pub dpi_enabled: bool,
     #[serde(default = "default_dpi_strategy")]
     pub dpi_strategy: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub telegram_enabled: bool,
     #[serde(default = "default_tg_port")]
     pub telegram_port: u16,
@@ -114,7 +114,7 @@ impl Default for Settings {
             youtube_dpi: true,
             dpi_enabled: true,
             dpi_strategy: default_dpi_strategy(),
-            telegram_enabled: false,
+            telegram_enabled: true,
             telegram_port: default_tg_port(),
             telegram_secret: String::new(),
             local_domain: default_local_domain(),

@@ -2,4 +2,9 @@
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 /etc/init.d/wireproxy-router stop 2>/dev/null || true
 /etc/init.d/wireproxy-router disable 2>/dev/null || true
+if command -v uci >/dev/null 2>&1 && uci -q get dhcp.@dnsmasq[0].addnhosts 2>/dev/null | grep -q '/opt/wireproxy-router/dnsmasq-hosts'; then
+  uci -q del_list dhcp.@dnsmasq[0].addnhosts='/opt/wireproxy-router/dnsmasq-hosts' 2>/dev/null || true
+  uci -q commit dhcp 2>/dev/null || true
+  /etc/init.d/dnsmasq reload 2>/dev/null || true
+fi
 exit 0

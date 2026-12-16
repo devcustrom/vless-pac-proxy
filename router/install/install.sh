@@ -12,6 +12,8 @@ if [ "$ARCH" != "aarch64" ] && [ "$ARCH" != "arm64" ]; then
 fi
 mkdir -p /opt/wireproxy-router
 chmod 700 /opt/wireproxy-router 2>/dev/null || true
+/etc/init.d/wireproxy-router stop 2>/dev/null || true
+rm -f /usr/bin/wireproxy-router
 cp "$DIR/wireproxy-router" /usr/bin/wireproxy-router
 chmod 755 /usr/bin/wireproxy-router
 cp "$DIR/wireproxy-router.init" /etc/init.d/wireproxy-router

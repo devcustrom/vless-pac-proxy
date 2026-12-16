@@ -157,6 +157,7 @@ async fn status_json(state: &Arc<AppState>) -> Value {
         "strategies": stored.strategies,
         "telegramLink": telegram_link,
         "localDomainUrl": format!("http://{}", stored.settings.local_domain),
+        "localDomainIpUrl": format!("http://{}", stored.settings.effective_local_ip()),
         "routes": {
             "directConfigured": xray_config::direct_domains_count(&stored.settings)
         }

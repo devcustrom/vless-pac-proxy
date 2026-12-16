@@ -113,6 +113,7 @@ impl Runtime {
             children.nft_active,
         )
         .await;
+        let _ = sync_dnsmasq_hosts(&self.data_dir, None, None).await;
         children.gateway_active = false;
         children.nft_active = false;
         children.byedpi_port = 0;
@@ -129,6 +130,7 @@ impl Runtime {
             stop_child(&mut children.xray).await;
             stop_child(&mut children.byedpi).await;
             stop_child(&mut children.tgws).await;
+            cleanup_stale_engines(&self.data_dir);
             cleanup_firewall(
                 &children.local_ip,
                 &children.lan_if,
@@ -249,6 +251,17 @@ impl Runtime {
             *dns = DnsConfig::default();
         }
 
+        let dnsmasq_result = if nft_active {
+            sync_dnsmasq_hosts(&self.data_dir, Some(&settings.local_domain), Some(&local_ip)).await
+        } else {
+            sync_dnsmasq_hosts(&self.data_dir, None, None).await
+        };
+        if let Err(error) = dnsmasq_result {
+            let message = format!("dnsmasq: {error:#}");
+            log_line(&message);
+            errors.push(message);
+        }
+
         let last_error = if errors.is_empty() {
             None
         } else {
@@ -293,6 +306,7 @@ impl Runtime {
             .arg("-x")
             .arg("0")
             .args(&tokens)
+            .process_group(0)
             .stdout(std::process::Stdio::from(log.try_clone()?))
             .stderr(std::process::Stdio::from(log))
             .kill_on_drop(true)
@@ -329,6 +343,7 @@ impl Runtime {
             .arg("run")
             .arg("-c")
             .arg(&config_path)
+            .process_group(0)
             .stdout(std::process::Stdio::from(log.try_clone()?))
             .stderr(std::process::Stdio::from(log))
             .kill_on_drop(true)
@@ -376,6 +391,7 @@ impl Runtime {
             .arg(&config_path)
             .arg("--log-file")
             .arg(self.data_dir.join("tgws-proxy.log"))
+            .process_group(0)
             .stdout(std::process::Stdio::from(log.try_clone()?))
             .stderr(std::process::Stdio::from(log))
             .kill_on_drop(true)
@@ -405,7 +421,18 @@ fn child_alive(slot: &mut Option<Child>) -> bool {
 
 async fn stop_child(slot: &mut Option<Child>) {
     if let Some(mut child) = slot.take() {
-        let _ = child.kill().await;
+        let alive = matches!(child.try_wait(), Ok(None));
+        #[cfg(unix)]
+        if alive {
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+        }
+        if alive {
+            let _ = child.kill().await;
+        }
         let _ = child.wait().await;
     }
 }
@@ -591,6 +618,160 @@ async fn setup_firewall(
     }
     Ok(())
 }
+
+async fn sync_dnsmasq_hosts(data_dir: &Path, domain: Option<&str>, ip: Option<&str>) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, domain, ip);
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        if data_dir != Path::new("/opt/wireproxy-router") {
+            return Ok(());
+        }
+        let hosts_path = data_dir.join("dnsmasq-hosts");
+        let hosts_path_str = hosts_path.to_string_lossy().to_string();
+        let desired = match (domain, ip) {
+            (Some(domain), Some(ip)) => {
+                let domain = domain.trim().to_lowercase();
+                let ip = ip.trim();
+                if domain.is_empty() || ip.parse::<Ipv4Addr>().is_err() {
+                    String::new()
+                } else {
+                    format!("{ip} {domain}\n")
+                }
+            }
+            _ => String::new(),
+        };
+        let exists = hosts_path.exists();
+        if desired.is_empty() && !exists {
+            return Ok(());
+        }
+        let current = if exists {
+            fs::read_to_string(&hosts_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut changed = false;
+        if !exists || current != desired {
+            fs::write(&hosts_path, desired.as_bytes())
+                .with_context(|| format!("не удалось записать {}", hosts_path.display()))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&hosts_path, fs::Permissions::from_mode(0o644));
+            changed = true;
+        }
+        if desired.is_empty() {
+            if changed {
+                let _ = Command::new("/etc/init.d/dnsmasq")
+                    .arg("reload")
+                    .output()
+                    .await;
+            }
+            return Ok(());
+        }
+        let get = Command::new("uci")
+            .args(["-q", "get", "dhcp.@dnsmasq[0].addnhosts"])
+            .output()
+            .await
+            .context("не удалось проверить настройки dnsmasq")?;
+        let has_path = String::from_utf8_lossy(&get.stdout)
+            .split_whitespace()
+            .any(|part| part.trim_matches(|c| c == '\'' || c == '"') == hosts_path_str);
+        if !has_path {
+            let add = Command::new("uci")
+                .args([
+                    "add_list",
+                    &format!("dhcp.@dnsmasq[0].addnhosts={hosts_path_str}"),
+                ])
+                .output()
+                .await
+                .context("не удалось добавить addnhosts в dnsmasq")?;
+            if !add.status.success() {
+                bail!("uci add_list: {}", String::from_utf8_lossy(&add.stderr).trim());
+            }
+            let commit = Command::new("uci")
+                .args(["commit", "dhcp"])
+                .output()
+                .await
+                .context("не удалось сохранить настройки dnsmasq")?;
+            if !commit.status.success() {
+                bail!("uci commit: {}", String::from_utf8_lossy(&commit.stderr).trim());
+            }
+            changed = true;
+        }
+        if changed {
+            let reload = Command::new("/etc/init.d/dnsmasq")
+                .arg("reload")
+                .output()
+                .await
+                .context("не удалось перезапустить dnsmasq")?;
+            if !reload.status.success() {
+                bail!(
+                    "dnsmasq reload: {}",
+                    String::from_utf8_lossy(&reload.stderr).trim()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn cleanup_stale_engines(data_dir: &Path) {
+    let Ok(bin) = fs::canonicalize(bin_dir(data_dir)) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    let own = std::process::id() as i32;
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_string_lossy()
+            .parse::<i32>()
+            .ok()
+        else {
+            continue;
+        };
+        if pid <= 1 || pid == own {
+            continue;
+        }
+        let Ok(cwd) = fs::read_link(format!("/proc/{pid}/cwd")) else {
+            continue;
+        };
+        if cwd != bin {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let argv0 = cmdline.split(|byte| *byte == 0).next().unwrap_or_default();
+        let argv0 = String::from_utf8_lossy(argv0);
+        if matches!(argv0.as_ref(), "./xray" | "./ciadpi" | "./tgws-proxy") {
+            pids.push(pid);
+        }
+    }
+    if pids.is_empty() {
+        return;
+    }
+    for pid in &pids {
+        unsafe {
+            libc::kill(*pid, libc::SIGTERM);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    for pid in &pids {
+        unsafe {
+            libc::kill(*pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn cleanup_stale_engines(_data_dir: &Path) {}
 
 pub fn telegram_link(settings: &crate::state::Settings, port: u16) -> String {
     format!(

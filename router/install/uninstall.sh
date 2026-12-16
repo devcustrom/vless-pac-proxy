@@ -6,6 +6,11 @@ if [ "$(id -u)" != "0" ]; then
 fi
 /etc/init.d/wireproxy-router stop 2>/dev/null || true
 /etc/init.d/wireproxy-router disable 2>/dev/null || true
+if command -v uci >/dev/null 2>&1 && uci -q get dhcp.@dnsmasq[0].addnhosts 2>/dev/null | grep -q '/opt/wireproxy-router/dnsmasq-hosts'; then
+  uci -q del_list dhcp.@dnsmasq[0].addnhosts='/opt/wireproxy-router/dnsmasq-hosts' 2>/dev/null || true
+  uci -q commit dhcp 2>/dev/null || true
+  /etc/init.d/dnsmasq reload 2>/dev/null || true
+fi
 rm -f /usr/bin/wireproxy-router /etc/init.d/wireproxy-router
 if [ "${1:-}" = "--purge" ]; then
   rm -rf /opt/wireproxy-router
