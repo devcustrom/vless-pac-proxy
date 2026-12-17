@@ -28,8 +28,15 @@ object ByeDpi {
     var activePort: Int = PORT
         private set
 
+    @Volatile
+    var startedAt: Long = 0L
+        private set
+
     val running: Boolean
         get() = process?.isAlive == true
+
+    val runningMode: String?
+        get() = activeMode
 
     /** Starts ByeDPI (or reuses it) and takes one reference. */
     @Synchronized
@@ -47,12 +54,41 @@ object ByeDpi {
             held = refs
             stopProcess()
         }
+        return startProcess(context, mode, Ports.pickFree(PORT), held + 1)
+    }
+
+    /**
+     * Switches the running ciadpi to another strategy while keeping the same
+     * loopback port, so hev/Xray/Telegram keep working without a tunnel
+     * restart. Returns false only if both the old port and a fresh port failed
+     * to start; callers compare [activePort] to detect a port change.
+     */
+    @Synchronized
+    fun switchStrategy(context: Context, mode: String): Boolean {
+        DpiStrategyStore.init(context)
+        val held = refs.coerceAtLeast(1)
+        if (running && activeMode == mode) {
+            refs = held
+            return true
+        }
+        val oldPort = activePort
+        if (running) stopProcess()
+        if (startProcess(context, mode, oldPort, held)) return true
+        Log.w(TAG, "switch on port $oldPort failed: $lastError")
+        return startProcess(context, mode, Ports.pickFree(PORT), held)
+    }
+
+    private fun startProcess(
+        context: Context,
+        mode: String,
+        port: Int,
+        refsAfterSuccess: Int,
+    ): Boolean {
         val binary = File(context.applicationInfo.nativeLibraryDir, "libciadpi.so")
         if (!binary.isFile) {
             lastError = "ByeDPI-бинарник не найден"
             return false
         }
-        val port = Ports.pickFree(PORT)
         // Match Zaprett's ciadpi invocation: don't pass -I (binding to an IPv4
         // address disables IPv6 in ciadpi) or -U (it isn't needed for TCP).
         val args = mutableListOf(
@@ -71,7 +107,8 @@ object ByeDpi {
                 activePort = port
                 activeMode = mode
                 lastError = null
-                refs = held + 1
+                refs = refsAfterSuccess
+                startedAt = System.currentTimeMillis()
                 true
             } else {
                 stopProcess()

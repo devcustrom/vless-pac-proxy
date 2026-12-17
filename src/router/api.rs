@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::router::state::{random_hex, unix_now, Strategy};
+use crate::router::state::{unix_now, Strategy};
 use crate::router::strategies;
 use crate::state::AppState;
 
@@ -31,13 +31,10 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/api/router/strategies/select", post(strategies_select))
         .route("/api/router/strategies/auto", post(strategies_auto))
         .route("/api/router/logs", get(logs_get))
-        .route("/api/router/telegram-page", get(telegram_page_get))
-        .with_state(state)
-}
-
-pub fn tg_page_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .fallback(tg_page)
+        .route("/share-tg", get(share_tg_page))
+        .route("/tg-lan", get(legacy_removed))
+        .route("/tg", get(legacy_removed))
+        .route("/tg.lan", get(legacy_removed))
         .with_state(state)
 }
 
@@ -194,25 +191,11 @@ async fn config_post(
         }
         file.settings.local_ip = ip.to_string();
     }
-    if let Some(value) = body.get("localDomain").and_then(Value::as_str) {
-        let domain = value.trim().to_lowercase();
-        if !valid_domain_name(&domain) {
-            return bad("Некорректный локальный домен").into_response();
-        }
-        if let Err(error) = crate::router::replace_telegram_domain_in_store(&st, &domain) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("{error:#}") })),
-            )
-                .into_response();
-        }
-        file.settings.local_domain = domain;
-    }
-    if let Some(value) = body.get("youtubeDpi").and_then(Value::as_bool) {
-        file.settings.youtube_dpi = value;
-    }
     if let Some(value) = body.get("dpiEnabled").and_then(Value::as_bool) {
         file.settings.dpi_enabled = value;
+    }
+    if let Some(value) = body.get("vpnEnabled").and_then(Value::as_bool) {
+        file.settings.vpn_enabled = Some(value);
     }
     if let Some(value) = body.get("dpiStrategy").and_then(Value::as_str) {
         if !valid_strategy_id(value) {
@@ -220,40 +203,24 @@ async fn config_post(
         }
         file.settings.dpi_strategy = value.trim().to_string();
     }
-    if let Some(value) = body.get("webProxyUser").and_then(Value::as_str) {
-        let user = value.trim();
-        if user.is_empty()
-            || user.len() > 64
-            || user.chars().any(|c| c.is_whitespace() || c == ':')
-        {
-            return bad("Некорректный логин web-proxy").into_response();
+    let was_gateway = ctx.file_snapshot().settings.gateway_requested();
+    if file.settings.gateway_requested() {
+        if let Err(error) = st.update_settings(|settings| settings.xray_enabled = true) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{error:#}") })),
+            )
+                .into_response();
         }
-        file.settings.web_proxy_user = user.to_string();
-    }
-    let previous_mode = ctx.file_snapshot().settings.mode;
-    if let Some(value) = body.get("mode").and_then(Value::as_str) {
-        if !matches!(value, "off" | "vpn" | "dpi") {
-            return bad("mode должен быть off|vpn|dpi").into_response();
+    } else if was_gateway {
+        if let Err(error) = st.update_settings(|settings| settings.xray_enabled = false) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{error:#}") })),
+            )
+                .into_response();
         }
-        if value != "off" {
-            if let Err(error) = st.update_settings(|settings| settings.xray_enabled = true) {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("{error:#}") })),
-                )
-                    .into_response();
-            }
-        } else if previous_mode != "off" {
-            if let Err(error) = st.update_settings(|settings| settings.xray_enabled = false) {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("{error:#}") })),
-                )
-                    .into_response();
-            }
-            st.xr.stop();
-        }
-        file.settings.mode = value.to_string();
+        st.xr.stop();
     }
     if let Some(value) = body.get("directDomains") {
         let mut domains = Vec::new();
@@ -335,7 +302,8 @@ async fn connect_post(
             .into_response();
     }
     let mut file = ctx.file_snapshot();
-    file.settings.mode = "vpn".into();
+    file.settings.vpn_enabled = Some(true);
+    file.settings.model_v2 = true;
     file.normalize();
     if let Err(error) = ctx.save_file(&file) {
         return (
@@ -354,8 +322,10 @@ async fn disconnect_post(State(st): State<Arc<AppState>>) -> Response {
         return bad("router mode disabled").into_response();
     };
     let mut file = ctx.file_snapshot();
-    let was_active = file.settings.mode != "off";
-    file.settings.mode = "off".into();
+    let was_active = file.settings.gateway_requested();
+    file.settings.vpn_enabled = Some(false);
+    file.settings.dpi_enabled = false;
+    file.settings.model_v2 = true;
     if let Err(error) = ctx.save_file(&file) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -385,14 +355,19 @@ async fn dpi_only(
         return bad("router mode disabled").into_response();
     };
     let mut file = ctx.file_snapshot();
-    let previous = file.settings.mode.clone();
+    let was_gateway = file.settings.gateway_requested();
     if body.enabled {
-        let _ = st.update_settings(|settings| settings.xray_enabled = true);
-    } else if previous == "dpi" {
-        let _ = st.update_settings(|settings| settings.xray_enabled = false);
-        st.xr.stop();
+        file.settings.dpi_enabled = true;
+    } else {
+        file.settings.dpi_enabled = false;
     }
-    file.settings.mode = if body.enabled { "dpi".into() } else { "off".into() };
+    file.settings.model_v2 = true;
+    let gateway = file.settings.gateway_requested();
+    if gateway {
+        let _ = st.update_settings(|settings| settings.xray_enabled = true);
+    } else if was_gateway {
+        let _ = st.update_settings(|settings| settings.xray_enabled = false);
+    }
     if let Err(error) = ctx.save_file(&file) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -479,7 +454,38 @@ async fn strategies_auto(State(st): State<Arc<AppState>>) -> Response {
         return bad("router mode disabled").into_response();
     };
     let file = ctx.file_snapshot();
-    let results = strategies::test_strategies(&ctx.data_dir, file.strategies.clone(), 3).await;
+    let state_map = st.store.domain_states().unwrap_or_default();
+    let mut target: Option<(String, Option<String>)> = None;
+    for domain in crate::route_auto::tracked_domains(&st) {
+        let state = state_map.get(&domain);
+        if let Some(raw) = state.and_then(|s| s.probe_url.clone()) {
+            target = Some((raw, state.and_then(|s| s.probe_expect.clone())));
+            break;
+        }
+        if state.map(|s| s.direct_broken).unwrap_or(false) {
+            target = Some((
+                format!("https://{domain}/"),
+                state.and_then(|s| s.probe_expect.clone()),
+            ));
+            break;
+        }
+    }
+    if target.is_none() {
+        if let Some(domain) = crate::route_auto::tracked_domains(&st).into_iter().next() {
+            target = Some((format!("https://{domain}/"), None));
+        }
+    }
+    let Some((target_url, expect)) = target else {
+        return bad("Нет доменов для автоподбора DPI-стратегий").into_response();
+    };
+    let results = strategies::test_strategies(
+        &ctx.data_dir,
+        file.strategies.clone(),
+        3,
+        &target_url,
+        expect.as_deref(),
+    )
+    .await;
     let mut file = ctx.file_snapshot();
     let mut best: Option<(String, u64)> = None;
     for result in &results {
@@ -509,11 +515,8 @@ async fn strategies_auto(State(st): State<Arc<AppState>>) -> Response {
     crate::router::notify_apply();
     let mut value = crate::router::status_json(&st);
     value["bestStrategy"] = json!(best.as_ref().map(|(id, _)| id));
+    value["testedUrl"] = json!(target_url);
     Json(value).into_response()
-}
-
-async fn telegram_page_get(State(st): State<Arc<AppState>>) -> Json<Value> {
-    Json(crate::router::lan_page::telegram_page_data(&st))
 }
 
 async fn logs_get() -> Json<Value> {
@@ -534,71 +537,14 @@ async fn logs_get() -> Json<Value> {
     Json(json!({ "lines": lines }))
 }
 
-async fn tg_page(State(st): State<Arc<AppState>>) -> Html<String> {
-    let Some(ctx) = crate::router::context() else {
-        return Html("router mode disabled".into());
-    };
-    let file = ctx.file_snapshot();
-    let settings = st.settings_snapshot();
-    let status = ctx.status_snapshot();
-    let port = if status.tgws_port > 0 {
-        status.tgws_port
-    } else {
-        settings.telegram_port
-    };
-    let running = status.tgws_running && settings.telegram_enabled;
-    let link = crate::telegram::link::build_link(
-        file.settings.lan_ip.trim(),
-        port,
-        &settings.telegram_secret,
-        &settings.telegram_fake_tls,
+async fn legacy_removed() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        "Маршрут удалён. Публичная страница Telegram: /share-tg\n",
     )
-    .unwrap_or_else(|_| format!(
-        "tg://proxy?server={}&port={port}&secret=dd{}",
-        file.settings.lan_ip.trim(),
-        settings.telegram_secret.trim()
-    ));
-    let domain = html_escape(&file.settings.local_domain);
-    let lan_ip = html_escape(&file.settings.lan_ip);
-    let html = if running {
-        let escaped_link = html_escape(&link);
-        format!(
-            r#"<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Telegram-прокси · {domain}</title>
-<style>body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}}main{{max-width:460px;width:100%;background:#171a21;border:1px solid #2b303a;border-radius:20px;padding:28px;text-align:center}}h1{{font-size:22px;margin:0 0 8px}}p{{color:#9aa4b2;line-height:1.5;margin:8px 0 18px}}a.btn{{display:block;background:#2ea6ff;color:#001018;text-decoration:none;font-weight:700;padding:16px 20px;border-radius:14px;font-size:18px}}code{{display:block;word-break:break-all;background:#0f1115;border-radius:12px;padding:12px;color:#c7d1df;font-size:12px;margin-top:18px}}.hint{{font-size:13px;color:#7c8796;margin-top:16px}}</style></head>
-<body><main>
-<h1>Telegram-прокси на NanoPi</h1>
-<p>Нажмите кнопку ниже, чтобы добавить прокси в Telegram. Устройство должно быть в этой же локальной сети.</p>
-<a class="btn" id="add" href="{escaped_link}">Добавить прокси в Telegram</a>
-<p class="hint">Если Telegram не открылся автоматически — нажмите кнопку ещё раз или скопируйте ссылку.</p>
-<code id="link">{escaped_link}</code>
-<p class="hint">Сервер: {lan_ip} · порт: {port} · домен: {domain}</p>
-<script>
-setTimeout(function(){{ try {{ document.getElementById('add').click(); }} catch (e) {{}} }}, 250);
-</script>
-</main></body></html>"#
-        )
-    } else {
-        format!(
-            r#"<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Telegram-прокси · {domain}</title>
-<style>body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}}main{{max-width:460px;background:#171a21;border:1px solid #2b303a;border-radius:20px;padding:28px;text-align:center}}p{{color:#9aa4b2;line-height:1.5}}</style></head>
-<body><main><h1>Telegram-прокси выключен</h1><p>Откройте панель Wireproxy Router на {lan_ip} и включите Telegram-прокси.</p></main></body></html>"#
-        )
-    };
-    Html(html)
+        .into_response()
 }
 
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-pub fn ensure_no_secret_logs(_value: &str) {
-    let _ = random_hex(1);
+async fn share_tg_page(State(st): State<Arc<AppState>>) -> Html<String> {
+    Html(crate::router::lan_page::telegram_page_html(&st))
 }

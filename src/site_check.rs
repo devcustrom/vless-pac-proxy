@@ -1,5 +1,5 @@
-//! Проверка доменов (напрямую / WireGuard / VLESS / Zapret) и фоновая
-//! проверка новых доменов из «Недавних сайтов».
+//! Проверка доменов по единой модели (контентная проба direct → DPI → VPN)
+//! и фоновая проверка новых доменов из «Недавних сайтов».
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,46 +27,73 @@ fn best_vpn(probes: &ProbeSet) -> Option<(AutoChannel, &ProbeResult)> {
 }
 
 pub async fn check_domain_full(st: &Arc<AppState>, domain: &str) -> CheckOutcome {
-    let probes = match crate::route_auto::probe(st, domain).await {
-        Ok(probes) => probes,
+    let outcome = match crate::route_auto::check_domain_route(st, domain).await {
+        Ok(outcome) => outcome,
         Err(e) => {
             wlog!("проверка {domain}: {e:#}");
-            ProbeSet {
+            let probes = ProbeSet {
                 direct: ProbeResult {
                     code: "000".to_string(),
                     ms: 0,
+                    content_ok: false,
                 },
                 ..ProbeSet::default()
-            }
+            };
+            let entry = CheckEntry {
+                domain: domain.to_string(),
+                direct: "000".into(),
+                vpn: "n/a".into(),
+                zapret: "n/a".into(),
+                zapret_running: false,
+                zapret_supported: false,
+                verdict: "blocked-everywhere".into(),
+                at: chrono::Utc::now().to_rfc3339(),
+            };
+            let _ = st.store.insert_check(&entry);
+            return CheckOutcome {
+                entry,
+                probes,
+                best: None,
+                in_auto: false,
+            };
         }
     };
-
-    let direct = probes.direct.code.clone();
+    let probes = outcome.probes;
+    let state = outcome.state;
+    let direct_ok = probes.direct.usable();
+    let direct = if direct_ok {
+        probes.direct.code.clone()
+    } else if probes.direct.code == "000" {
+        "000".to_string()
+    } else {
+        format!("{} (контент)", probes.direct.code)
+    };
     let vpn_best = best_vpn(&probes);
     let vpn = vpn_best
-        .map(|(_, item)| item.code.clone())
-        .or_else(|| probes.wireguard.as_ref().map(|item| item.code.clone()))
-        .or_else(|| probes.vless.as_ref().map(|item| item.code.clone()))
-        .unwrap_or_else(|| "000".to_string());
-    let zapret = if probes.zapret_running {
-        direct.clone()
-    } else {
-        "n/a".to_string()
-    };
-
-    let ok = |c: &str| c != "000" && c != "403" && c != "451";
-    let verdict = if ok(&vpn) && !ok(&direct) {
-        "vpn-helps"
-    } else if ok(&direct) && !ok(&vpn) {
+        .map(|(channel, item)| {
+            let name = match channel {
+                AutoChannel::Wireguard => "wg",
+                AutoChannel::Vless => "vless",
+                AutoChannel::Direct => "direct",
+            };
+            format!("{name} {}", item.code)
+        })
+        .or_else(|| match state.last_route.as_deref() {
+            Some("vpn") => Some("vpn настроен".to_string()),
+            Some("dpi") => Some("dpi".to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "n/a".to_string());
+    let verdict = if direct_ok {
         "direct-only"
-    } else if ok(&direct) && ok(&vpn) {
-        "both-ok"
-    } else if probes.zapret_running && ok(&zapret) && !ok(&vpn) {
-        "zapret-helps"
-    } else if vpn == "000" {
-        "blocked-everywhere"
+    } else if state.last_route.as_deref() == Some("dpi") {
+        "dpi-helps"
+    } else if state.last_route.as_deref() == Some("vpn") {
+        "vpn-helps"
+    } else if vpn_best.is_some() {
+        "vpn-helps"
     } else {
-        "challenge"
+        "blocked-everywhere"
     };
 
     let in_auto = st
@@ -74,26 +101,25 @@ pub async fn check_domain_full(st: &Arc<AppState>, domain: &str) -> CheckOutcome
         .lock()
         .map(|domains| domains.extra.iter().any(|item| item == domain))
         .unwrap_or(false);
-    let best = if in_auto {
-        crate::route_auto::store_decision(st, domain, &probes)
-    } else {
-        crate::route_auto::choose(None, &probes)
-    };
-
+    let best = outcome.decision.clone();
     let entry = CheckEntry {
         domain: domain.to_string(),
-        direct: direct.clone(),
-        vpn: vpn.clone(),
-        zapret: zapret.clone(),
-        zapret_running: probes.zapret_running,
-        zapret_supported: crate::zapret::supported(),
+        direct,
+        vpn,
+        zapret: "n/a".to_string(),
+        zapret_running: false,
+        zapret_supported: false,
         verdict: verdict.to_string(),
         at: chrono::Utc::now().to_rfc3339(),
     };
     if let Err(e) = st.store.insert_check(&entry) {
         wlog!("история проверок: {e:#}");
     }
-    wlog!("проверка {domain}: напрямую {direct}, VPN {vpn}, Zapret {zapret} -> {verdict}");
+    wlog!(
+        "проверка {domain}: напрямую {}, маршрут {} -> {verdict}",
+        entry.direct,
+        state.last_route.as_deref().unwrap_or("?")
+    );
     CheckOutcome {
         entry,
         probes,
@@ -119,22 +145,19 @@ async fn add_unavailable(st: &Arc<AppState>, domain: &str) {
         return;
     }
     let mut added = false;
-    let sets = match st.mutate_domain_sets(|sets| {
+    if let Err(e) = st.mutate_domain_sets(|sets| {
         if !sets.extra.iter().any(|d| d == domain) {
             sets.extra.push(domain.to_string());
             added = true;
         }
     }) {
-        Ok(sets) => sets,
-        Err(e) => {
-            wlog!("автопроверка: не удалось добавить {domain} — {e}");
-            return;
-        }
-    };
+        wlog!("автопроверка: не удалось добавить {domain} — {e}");
+        return;
+    }
     if !added {
         return;
     }
-    crate::zapret::sync_domains(st, &sets.extra);
+    crate::router::notify_apply();
     crate::route_auto::spawn_check_one(st.clone(), domain.to_string());
     wlog!("автопроверка: {domain} недоступен напрямую, добавлен в авто-список");
     let st = st.clone();
@@ -166,8 +189,15 @@ async fn run_cycle(st: &Arc<AppState>) {
         if let Err(e) = st.store.mark_checked(&domain, now) {
             wlog!("автопроверка: {e:#}");
         }
-        let entry = check_domain(st, &domain).await;
-        if settings.auto_add_unavailable && entry.verdict == "vpn-helps" {
+        let _entry = check_domain(st, &domain).await;
+        let broken = st
+            .store
+            .domain_state(&domain)
+            .ok()
+            .flatten()
+            .map(|state| state.direct_broken)
+            .unwrap_or(false);
+        if settings.auto_add_unavailable && broken {
             add_unavailable(st, &domain).await;
         }
     }

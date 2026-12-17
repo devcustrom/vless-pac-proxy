@@ -49,11 +49,101 @@ const autoDomains = computed(() => props.s.extra || [])
 const directDomains = computed(() => props.s.directDomains || [])
 const routes = computed(() => props.s.autoRoutes || {})
 const vpnOnly = computed(() => new Set(props.s.vpnOnly || []))
+const dpiSet = computed(() => new Set(props.s.dpiDomains || []))
+const states = computed(() => props.s.domainStates || {})
 const pins = computed(() => props.s.domainXrayProfiles || {})
 const xrayConfigs = computed(() => xrayQuery.data.value?.configs || [])
+const editingProbe = ref('')
+const probeDraft = ref({ probeUrl: '', probeExpect: '' })
+const stateBusy = ref('')
 
 function isVpnOnly(domain) {
   return vpnOnly.value.has(domain)
+}
+
+function isDpiOnly(domain) {
+  return dpiSet.value.has(domain)
+}
+
+function stateFor(domain) {
+  let current = String(domain || '').toLowerCase()
+  const map = states.value
+  while (current) {
+    if (map[current]) return map[current]
+    const dot = current.indexOf('.')
+    if (dot < 0) break
+    current = current.slice(dot + 1)
+  }
+  return null
+}
+
+function overrideFor(domain) {
+  if (directDomains.value.includes(domain)) return 'direct'
+  if (isVpnOnly(domain)) return 'vpn'
+  if (isDpiOnly(domain)) return 'dpi'
+  return 'auto'
+}
+
+function refreshStatus() {
+  window.dispatchEvent(new Event('wpc:status-refresh'))
+}
+
+async function setOverride(domain, route) {
+  stateBusy.value = `${domain}:route`
+  try {
+    await post('/api/extra', { action: 'route-set', domain, route })
+    notify(`${domain}: маршрут ${route}`)
+    refreshStatus()
+  } catch {
+    /* тост уже показан */
+  } finally {
+    stateBusy.value = ''
+  }
+}
+
+async function toggleBroken(domain) {
+  const current = !!stateFor(domain)?.directBroken
+  stateBusy.value = `${domain}:broken`
+  try {
+    await post('/api/domain-state', { domain, directBroken: !current })
+    notify(current ? `${domain}: пометка снята, авто-проба снова активна` : `${domain}: помечен «Напрямую не открывается»`)
+    refreshStatus()
+  } catch {
+    /* тост уже показан */
+  } finally {
+    stateBusy.value = ''
+  }
+}
+
+function openProbe(domain) {
+  if (editingProbe.value === domain) {
+    editingProbe.value = ''
+    return
+  }
+  const state = stateFor(domain) || {}
+  probeDraft.value = {
+    probeUrl: state.probeUrl || `https://${domain}/`,
+    probeExpect: state.probeExpect || '',
+  }
+  editingProbe.value = domain
+}
+
+async function saveProbe(domain) {
+  stateBusy.value = `${domain}:probe`
+  try {
+    await post('/api/domain-state', {
+      domain,
+      probeUrl: probeDraft.value.probeUrl,
+      probeExpect: probeDraft.value.probeExpect,
+    })
+    notify(`${domain}: параметры контентной пробы сохранены`)
+    editingProbe.value = ''
+    refreshStatus()
+  } catch {
+    /* тост уже показан */
+  } finally {
+    stateBusy.value = ''
+  }
 }
 
 function routeInfo(domain) {
@@ -117,17 +207,26 @@ function routeBadge(domain) {
     }
     return { variant: 'success', text: `Xray · ${config.name}` }
   }
-  if (isVpnOnly(domain)) {
-    return { variant: 'success', text: `Всегда VPN · ${pinnedChannel(domain)}` }
+  const state = stateFor(domain)
+  const override = overrideFor(domain)
+  if (state?.directBroken) {
+    const method = state.lastRoute === 'dpi' ? 'DPI' : state.lastRoute === 'vpn' ? 'VPN' : 'напрямую (нет способа)'
+    return {
+      variant: state.lastRoute === 'direct' ? 'destructive' : 'warning',
+      text: `Напрямую не открывается → ${method}${state.dpiStrategy && state.lastRoute === 'dpi' ? ` · ${state.dpiStrategy}` : ''}`,
+    }
   }
+  if (override === 'vpn') return { variant: 'success', text: 'Только VPN' }
+  if (override === 'dpi') return { variant: 'warning', text: 'Через DPI (fallback VPN)' }
+  if (override === 'direct') return { variant: 'outline', text: 'Напрямую' }
+  if (state?.lastRoute === 'dpi') return { variant: 'warning', text: `DPI${state.dpiStrategy ? ` · ${state.dpiStrategy}` : ''}` }
+  if (state?.lastRoute === 'vpn') return { variant: 'success', text: 'VPN' }
+  if (state?.lastRoute === 'direct') return { variant: 'outline', text: 'Напрямую' }
   const info = routeInfo(domain)
   if (!info) return { variant: 'outline', text: 'не проверено' }
-  if (info.available === false) return { variant: 'destructive', text: 'нет ответа' }
-  const ms = info.latencyMs ? ` · ${info.latencyMs} мс` : ''
-  if (info.route === 'wireguard') return { variant: 'success', text: `WireGuard${ms}` }
-  if (info.route === 'vless') return { variant: 'warning', text: `VLESS${ms}` }
-  if (info.viaZapret) return { variant: 'secondary', text: `Напрямую · Zapret${ms}` }
-  return { variant: 'outline', text: `Напрямую${ms}` }
+  if (info.route === 'wireguard') return { variant: 'success', text: 'WireGuard' }
+  if (info.route === 'vless') return { variant: 'warning', text: 'VLESS' }
+  return { variant: 'outline', text: 'Напрямую' }
 }
 
 function routeTitle(domain) {
@@ -141,21 +240,24 @@ function routeTitle(domain) {
       ? `Xray-профиль: ${name}${scope}\nПравило «Напрямую» имеет приоритет`
       : `Профиль ${pin.slug}${scope} удалён или невалиден — домен будет блокироваться`
   }
-  if (isVpnOnly(domain)) {
-    return 'Всегда через VPN: прямой ответ 200 может быть региональной заглушкой'
+  const state = stateFor(domain)
+  const lines = []
+  if (state) {
+    if (state.directBroken) lines.push('Пометка: напрямую не открывается')
+    if (state.directManual) lines.push('Пометка задана вручную')
+    if (state.dpiStrategy) lines.push(`DPI-стратегия: ${state.dpiStrategy}`)
+    if (state.dpiOk === true) lines.push('DPI-проба: успешно')
+    if (state.dpiOk === false) lines.push('DPI-проба: не помогло')
+    if (state.lastRoute) lines.push(`Фактический маршрут: ${state.lastRoute}`)
+    if (state.lastError) lines.push(`Ошибка: ${state.lastError}`)
+    if (state.lastChecked) {
+      lines.push(`Проверено: ${new Date(state.lastChecked * 1000).toLocaleString()}`)
+    }
+  } else {
+    lines.push('Домен ещё не проверялся')
   }
-  const info = routeInfo(domain)
-  if (!info) return 'Домен ещё не проверялся'
-  const part = (label, item) =>
-    item ? `${label}: ${item.code === '000' ? 'нет ответа' : item.code}, ${item.ms} мс` : null
-  return [
-    part('напрямую', info.direct),
-    part('WireGuard', info.wireguard),
-    part('VLESS', info.vless),
-    info.checkedAt ? `проверено ${new Date(info.checkedAt * 1000).toLocaleString()}` : null,
-  ]
-    .filter(Boolean)
-    .join('\n')
+  lines.push(`Override: ${overrideFor(domain)}`)
+  return lines.join('\n')
 }
 
 function openAdd(direct = false) {
@@ -234,7 +336,7 @@ async function checkAll() {
 <template>
   <Card
     title="Маршрутизация доменов"
-    description="Один список: маршрут выбирается автоматически по скорости. Перепроверка раз в 10 минут."
+    description="Автоматическая цепочка: контентная проба напрямую → «Напрямую не открывается» → DPI → VPN. Проверка раз в 10 минут."
   >
     <template #icon>
       <ListFilter class="h-4 w-4 text-primary" />
@@ -266,75 +368,126 @@ async function checkAll() {
         </summary>
         <div class="mt-3 space-y-2">
           <p class="text-xs text-muted-foreground">
-            Проверяем напрямую, через Zapret, WireGuard и VLESS — выбираем самый быстрый
-            рабочий путь. Кнопка с булавкой закрепляет домен за VPN, если прямой ответ 200
-            на самом деле является региональной заглушкой. Кнопка с сервером закрепляет
-            конкретный Xray-профиль. Поддомены учитываются автоматически.
+            Сначала проверяем реальный контент напрямую (не только HTTP-код). Если напрямую
+            не открывается — ставим пометку и пробуем DPI с автоподбором стратегии, затем VPN.
+            Выключенные способы пропускаются. Override: auto / напрямую / через DPI / только VPN.
+            Поддомены наследуют правила.
           </p>
           <ul v-if="autoDomains.length" class="divide-y rounded-lg border">
             <li
               v-for="item in autoDomains"
               :key="item"
-              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
+              class="px-3 py-2 text-sm"
             >
-              <span class="min-w-0 break-all font-mono text-xs">{{ item }}</span>
-              <div class="flex items-center gap-1.5">
-                <Badge
-                  :variant="routeBadge(item).variant"
-                  :title="routeTitle(item)"
-                  class="whitespace-nowrap"
-                >
-                  {{ routeBadge(item).text }}
-                </Badge>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  :disabled="!!checking || !!removing || !!pinning || profileAction.isLoading.value"
-                  :aria-label="`Xray-профиль для ${item}`"
-                  :title="profileTitle(item)"
-                  @click="openProfile(item)"
-                >
-                  <Server
-                    class="h-3.5 w-3.5"
-                    :class="pinFor(item) ? 'fill-current text-primary' : ''"
-                  />
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  :loading="pinning === item"
-                  :disabled="!!checking || !!removing || !!pinning"
-                  :aria-label="`Всегда через VPN: ${item}`"
-                  :title="
-                    isVpnOnly(item)
-                      ? 'Вернуть авто-выбор маршрута'
-                      : 'Всегда через VPN, даже если прямой ответ 200'
-                  "
-                  @click="toggleVpnOnly(item)"
-                >
-                  <Pin class="h-3.5 w-3.5" :class="isVpnOnly(item) ? 'fill-current' : ''" />
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  :loading="checking === item"
-                  :disabled="!!checking || !!removing || !!pinning"
-                  :aria-label="`Проверить ${item}`"
-                  :title="`Проверить ${item}`"
-                  @click="checkOne(item)"
-                >
-                  <Activity class="h-3.5 w-3.5" />
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  :loading="removing === `auto:${item}`"
-                  :disabled="!!removing || !!checking || !!pinning"
-                  :aria-label="`Удалить ${item}`"
-                  :title="`Удалить ${item}`"
-                  @click="remove(item, false)"
-                >
-                  <Trash2 class="h-3.5 w-3.5" />
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="min-w-0 break-all font-mono text-xs">{{ item }}</span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <Badge
+                    :variant="routeBadge(item).variant"
+                    :title="routeTitle(item)"
+                    class="whitespace-nowrap"
+                  >
+                    {{ routeBadge(item).text }}
+                  </Badge>
+                  <select
+                    class="h-8 rounded-md border bg-background px-2 text-xs"
+                    :value="overrideFor(item)"
+                    :disabled="!!stateBusy || !!checking || !!removing"
+                    :aria-label="`Override маршрута для ${item}`"
+                    @change="setOverride(item, $event.target.value)"
+                  >
+                    <option value="auto">auto</option>
+                    <option value="direct">напрямую</option>
+                    <option value="dpi">через DPI</option>
+                    <option value="vpn">только VPN</option>
+                  </select>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    :loading="stateBusy === `${item}:broken`"
+                    :disabled="!!stateBusy || !!checking || !!removing"
+                    :title="stateFor(item)?.directBroken ? 'Снять пометку «Напрямую не открывается»' : 'Пометить «Напрямую не открывается»'"
+                    :aria-label="`Пометка «Напрямую не открывается» для ${item}`"
+                    @click="toggleBroken(item)"
+                  >
+                    {{ stateFor(item)?.directBroken ? 'Снять пометку' : 'Не открывается' }}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    :disabled="!!stateBusy"
+                    :title="`Контентная проба для ${item}`"
+                    @click="openProbe(item)"
+                  >
+                    Проба
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    :disabled="!!checking || !!removing || !!pinning || profileAction.isLoading.value || !!stateBusy"
+                    :aria-label="`Xray-профиль для ${item}`"
+                    :title="profileTitle(item)"
+                    @click="openProfile(item)"
+                  >
+                    <Server
+                      class="h-3.5 w-3.5"
+                      :class="pinFor(item) ? 'fill-current text-primary' : ''"
+                    />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    :loading="pinning === item"
+                    :disabled="!!checking || !!removing || !!pinning || !!stateBusy"
+                    :aria-label="`Всегда через VPN: ${item}`"
+                    :title="
+                      isVpnOnly(item)
+                        ? 'Вернуть авто-выбор маршрута'
+                        : 'Всегда через VPN, даже если прямой ответ 200'
+                    "
+                    @click="toggleVpnOnly(item)"
+                  >
+                    <Pin class="h-3.5 w-3.5" :class="isVpnOnly(item) ? 'fill-current' : ''" />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    :loading="checking === item"
+                    :disabled="!!checking || !!removing || !!pinning || !!stateBusy"
+                    :aria-label="`Проверить ${item}`"
+                    :title="`Проверить ${item}`"
+                    @click="checkOne(item)"
+                  >
+                    <Activity class="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    :loading="removing === `auto:${item}`"
+                    :disabled="!!removing || !!checking || !!pinning || !!stateBusy"
+                    :aria-label="`Удалить ${item}`"
+                    :title="`Удалить ${item}`"
+                    @click="remove(item, false)"
+                  >
+                    <Trash2 class="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+              <div v-if="editingProbe === item" class="mt-2 grid gap-2 rounded-md border bg-background p-2 sm:grid-cols-[1fr_1fr_auto]">
+                <input
+                  v-model="probeDraft.probeUrl"
+                  class="h-8 rounded-md border bg-background px-2 font-mono text-xs"
+                  placeholder="URL пробы (https://...)"
+                  aria-label="URL контентной пробы"
+                />
+                <input
+                  v-model="probeDraft.probeExpect"
+                  class="h-8 rounded-md border bg-background px-2 font-mono text-xs"
+                  placeholder="Ожидаемая подстрока в ответе (необязательно)"
+                  aria-label="Ожидаемый контент пробы"
+                />
+                <Button size="sm" :loading="stateBusy === `${item}:probe`" @click="saveProbe(item)">
+                  Сохранить пробу
                 </Button>
               </div>
             </li>

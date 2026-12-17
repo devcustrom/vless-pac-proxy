@@ -12,11 +12,12 @@ use crate::routing::AutoChannel;
 use crate::state::CheckEntry;
 
 const DB_FILE: &str = "wireproxy.db";
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub const DOMAIN_EXTRA: &str = "extra";
 pub const DOMAIN_DIRECT: &str = "direct";
 pub const DOMAIN_VPN_ONLY: &str = "vpn_only";
+pub const DOMAIN_DPI: &str = "dpi";
 
 #[derive(Debug, Clone, Default)]
 pub struct XrayProfileRow {
@@ -31,11 +32,36 @@ pub struct XrayProfileRow {
     pub active: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DomainSets {
     pub extra: Vec<String>,
     pub direct: Vec<String>,
     pub vpn_only: Vec<String>,
+    pub dpi: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainState {
+    pub domain: String,
+    #[serde(default)]
+    pub direct_broken: bool,
+    #[serde(default)]
+    pub direct_manual: bool,
+    #[serde(default)]
+    pub dpi_strategy: Option<String>,
+    #[serde(default)]
+    pub dpi_ok: Option<bool>,
+    #[serde(default)]
+    pub probe_url: Option<String>,
+    #[serde(default)]
+    pub probe_expect: Option<String>,
+    #[serde(default)]
+    pub last_checked: i64,
+    #[serde(default)]
+    pub last_route: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +224,18 @@ impl Store {
                     active_link TEXT,
                     entries_json TEXT NOT NULL DEFAULT '[]',
                     updated_at  INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS domain_states (
+                    domain          TEXT PRIMARY KEY,
+                    direct_broken   INTEGER NOT NULL DEFAULT 0,
+                    direct_manual   INTEGER NOT NULL DEFAULT 0,
+                    dpi_strategy    TEXT,
+                    dpi_ok          INTEGER,
+                    probe_url       TEXT,
+                    probe_expect    TEXT,
+                    last_checked    INTEGER NOT NULL DEFAULT 0,
+                    last_route      TEXT,
+                    last_error      TEXT
                  );",
             )?;
             let now = chrono::Utc::now().timestamp();
@@ -291,6 +329,72 @@ impl Store {
 
     pub fn replace_domain_sets(&self, sets: &DomainSets) -> Result<()> {
         self.mutate_domain_sets(|current| *current = sets.clone())?;
+        Ok(())
+    }
+
+    pub fn domain_states(&self) -> Result<HashMap<String, DomainState>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT domain, direct_broken, direct_manual, dpi_strategy, dpi_ok,
+                    probe_url, probe_expect, last_checked, last_route, last_error
+             FROM domain_states ORDER BY domain",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DomainState {
+                domain: row.get(0)?,
+                direct_broken: row.get::<_, i64>(1)? != 0,
+                direct_manual: row.get::<_, i64>(2)? != 0,
+                dpi_strategy: row.get(3)?,
+                dpi_ok: row.get::<_, Option<i64>>(4)?.map(|v| v != 0),
+                probe_url: row.get(5)?,
+                probe_expect: row.get(6)?,
+                last_checked: row.get(7)?,
+                last_route: row.get(8)?,
+                last_error: row.get(9)?,
+            })
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let state = row?;
+            out.insert(state.domain.clone(), state);
+        }
+        Ok(out)
+    }
+
+    pub fn domain_state(&self, domain: &str) -> Result<Option<DomainState>> {
+        Ok(self.domain_states()?.remove(domain))
+    }
+
+    pub fn save_domain_state(&self, state: &DomainState) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO domain_states(
+                domain, direct_broken, direct_manual, dpi_strategy, dpi_ok,
+                probe_url, probe_expect, last_checked, last_route, last_error
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(domain) DO UPDATE SET
+                direct_broken=excluded.direct_broken,
+                direct_manual=excluded.direct_manual,
+                dpi_strategy=excluded.dpi_strategy,
+                dpi_ok=excluded.dpi_ok,
+                probe_url=excluded.probe_url,
+                probe_expect=excluded.probe_expect,
+                last_checked=excluded.last_checked,
+                last_route=excluded.last_route,
+                last_error=excluded.last_error",
+            params![
+                state.domain,
+                state.direct_broken as i64,
+                state.direct_manual as i64,
+                state.dpi_strategy,
+                state.dpi_ok.map(|v| v as i64),
+                state.probe_url,
+                state.probe_expect,
+                state.last_checked,
+                state.last_route,
+                state.last_error,
+            ],
+        )?;
         Ok(())
     }
 
@@ -797,6 +901,7 @@ impl Store {
                 AutoChannel::parse(&row.get::<_, String>(1)?).unwrap_or(AutoChannel::Direct);
             let opt_probe = |code: Option<String>, ms: Option<i64>| match (code, ms) {
                 (Some(code), Some(ms)) => Some(ProbeResult {
+                    content_ok: code != "000",
                     code,
                     ms: ms.max(0) as u64,
                 }),
@@ -809,6 +914,7 @@ impl Store {
                     available: row.get::<_, i64>(2)? != 0,
                     latency_ms: row.get::<_, i64>(3)?.max(0) as u64,
                     direct: ProbeResult {
+                        content_ok: row.get::<_, String>(4)? != "000",
                         code: row.get(4)?,
                         ms: row.get::<_, i64>(5)?.max(0) as u64,
                     },
@@ -918,6 +1024,7 @@ fn load_domain_sets(conn: &Connection) -> Result<DomainSets> {
         extra: load_kind(conn, DOMAIN_EXTRA)?,
         direct: load_kind(conn, DOMAIN_DIRECT)?,
         vpn_only: load_kind(conn, DOMAIN_VPN_ONLY)?,
+        dpi: load_kind(conn, DOMAIN_DPI)?,
     })
 }
 
@@ -928,6 +1035,7 @@ fn write_domain_sets(conn: &Connection, sets: &DomainSets) -> Result<()> {
         (DOMAIN_EXTRA, &sets.extra),
         (DOMAIN_DIRECT, &sets.direct),
         (DOMAIN_VPN_ONLY, &sets.vpn_only),
+        (DOMAIN_DPI, &sets.dpi),
     ] {
         for (position, domain) in list.iter().enumerate() {
             conn.execute(
@@ -941,7 +1049,7 @@ fn write_domain_sets(conn: &Connection, sets: &DomainSets) -> Result<()> {
 }
 
 fn normalize_domain_sets(sets: &mut DomainSets) {
-    for list in [&mut sets.extra, &mut sets.direct, &mut sets.vpn_only] {
+    for list in [&mut sets.extra, &mut sets.direct, &mut sets.vpn_only, &mut sets.dpi] {
         let mut seen = HashSet::new();
         let mut normalized = Vec::with_capacity(list.len());
         for item in list.iter() {
@@ -984,10 +1092,12 @@ mod tests {
             direct: ProbeResult {
                 code: "403".into(),
                 ms: 80,
+                content_ok: true,
             },
             wireguard: Some(ProbeResult {
                 code: "200".into(),
                 ms: 120,
+                content_ok: true,
             }),
             vless: None,
             via_zapret: false,

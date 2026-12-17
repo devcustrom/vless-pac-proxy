@@ -283,7 +283,32 @@ pub async fn test_strategies(
     data_dir: &Path,
     strategies: Vec<Strategy>,
     concurrency: usize,
+    target_url: &str,
+    expect: Option<&str>,
 ) -> Vec<StrategyTestResult> {
+    let parsed_url = match crate::probe_util::parse_probe_url(Some(target_url), "") {
+        Ok(url) => url,
+        Err(error) => {
+            return strategies
+                .into_iter()
+                .map(|s| StrategyTestResult {
+                    id: s.id,
+                    latency_ms: None,
+                    error: Some(format!("{error:#}")),
+                })
+                .collect()
+        }
+    };
+    if let Err(error) = crate::probe_util::validate_probe_url(&parsed_url).await {
+        return strategies
+            .into_iter()
+            .map(|s| StrategyTestResult {
+                id: s.id,
+                latency_ms: None,
+                error: Some(format!("{error:#}")),
+            })
+            .collect();
+    }
     let binary = match ensure_ciadpi(data_dir).await {
         Ok(path) => path,
         Err(error) => {
@@ -304,9 +329,19 @@ pub async fn test_strategies(
         let semaphore = semaphore.clone();
         let port = pick_free_port(1400 + ((index % 20) as u16) * 20);
         let data_dir = data_dir.to_path_buf();
+        let parsed_url = parsed_url.clone();
+        let expect = expect.map(str::to_string);
         join.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            let result = test_one(&data_dir, &binary, &strategy, port).await;
+            let result = test_one(
+                &data_dir,
+                &binary,
+                &strategy,
+                port,
+                &parsed_url,
+                expect.as_deref(),
+            )
+            .await;
             StrategyTestResult {
                 id: strategy.id,
                 latency_ms: result.0,
@@ -328,6 +363,8 @@ async fn test_one(
     binary: &Path,
     strategy: &Strategy,
     port: u16,
+    target_url: &url::Url,
+    expect: Option<&str>,
 ) -> (Option<u64>, Option<String>) {
     let tokens = parse_args(&strategy.args);
     if tokens.is_empty() {
@@ -365,33 +402,18 @@ async fn test_one(
         return (None, Some("ciadpi не открыл порт".into()));
     }
     let started = Instant::now();
-    let client = reqwest::Client::builder()
-        .proxy(match reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")) {
-            Ok(proxy) => proxy,
-            Err(error) => {
-                let _ = child.kill().await;
-                return (None, Some(format!("socks proxy: {error}")));
-            }
-        })
-        .timeout(Duration::from_secs(5))
-        .user_agent("wireproxy-router-strategy-probe/1")
-        .build();
-    let result = match client {
-        Ok(client) => {
-            match client.get("https://www.youtube.com/").send().await {
-                Ok(response) => {
-                    let code = response.status().as_u16();
-                    if code < 500 && code != 403 && code != 451 {
-                        let ms = started.elapsed().as_millis() as u64;
-                        (Some(ms.max(1)), None)
-                    } else {
-                        (None, Some(format!("HTTP {code}")))
-                    }
-                }
-                Err(error) => (None, Some(format!("запрос: {error}"))),
-            }
-        }
-        Err(error) => (None, Some(format!("клиент: {error}"))),
+    let proxy = format!("socks5h://127.0.0.1:{port}");
+    let outcome = crate::probe_util::fetch_probe(target_url, expect, Some(&proxy)).await;
+    let result = if outcome.ok {
+        let ms = started.elapsed().as_millis() as u64;
+        (Some(ms.max(1)), None)
+    } else {
+        (
+            None,
+            outcome
+                .error
+                .or_else(|| Some(format!("HTTP {}", outcome.code))),
+        )
     };
     let _ = child.kill().await;
     let _ = child.wait().await;

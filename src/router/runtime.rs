@@ -17,7 +17,6 @@ use super::state::RouterFileState;
 use super::xray_config;
 use super::RouterContext;
 
-pub const TG_PAGE_PORT: u16 = 8788;
 const BYEDPI_DEFAULT_PORT: u16 = 11081;
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -74,11 +73,12 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
     }
 
     let mut errors: Vec<String> = Vec::new();
-    let mode = settings.mode.as_str();
-    let want_byedpi = mode == "dpi" || (mode == "vpn" && settings.dpi_enabled);
+    let vpn_enabled = settings.vpn_enabled();
+    let dpi_enabled = settings.dpi_enabled;
+    let gateway_requested = settings.gateway_requested();
 
     let mut byedpi_port = 0u16;
-    if want_byedpi {
+    if dpi_enabled {
         match start_byedpi(&ctx.data_dir, &file).await {
             Ok((child, port)) => {
                 *ctx.byedpi.lock().await = Some(child);
@@ -97,64 +97,49 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
         status.byedpi_port = byedpi_port;
     }
 
-    // 2) Конфиг Xray и запуск движка.
-    let mut xray_wanted = mode == "vpn" || mode == "dpi";
-    let mut gateway_allowed = xray_wanted;
-    if mode != "off" && !desktop.xray_enabled {
-        let message = "Канал Xray/VLESS выключен".to_string();
-        crate::logging::log(&message);
-        errors.push(message);
-        gateway_allowed = false;
-        xray_wanted = false;
-    } else {
-    match mode {
-        "vpn" => {
+    // 2) Конфиг Xray и запуск движка. Единая модель: VPN и DPI — независимые
+    // способы; маршрут по домену решает route_plan. Если VPN включён, но
+    // рабочего профиля нет — fallback на direct/DPI.
+    let mut gateway_allowed = gateway_requested;
+    if gateway_requested {
+        let mut vpn_applied = false;
+        if vpn_enabled {
             match apply_vpn_config(ctx, st, &settings).await {
-                Ok(started) => {
-                    if !started {
-                        gateway_allowed = false;
-                    }
-                }
+                Ok(true) => vpn_applied = true,
+                Ok(false) => {}
                 Err(error) => {
-                    let message = format!("VPN: {error:#}");
+                    let message = format!("VPN недоступен — fallback direct/DPI: {error:#}");
                     crate::logging::log(&message);
                     errors.push(message);
-                    gateway_allowed = false;
                 }
             }
         }
-        "dpi" => {
-            if let Err(error) = apply_dpi_config(ctx, st, &settings, &file, byedpi_port).await {
-                let message = format!("Xray DPI: {error:#}");
+        if !vpn_applied {
+            if let Err(error) = apply_direct_config(ctx, st, dpi_enabled && byedpi_port > 0).await {
+                let message = format!("Xray direct/DPI: {error:#}");
                 crate::logging::log(&message);
                 errors.push(message);
                 gateway_allowed = false;
             }
         }
-        _ => {
-            if let Err(error) = restore_desktop_config(st).await {
-                let message = format!("Xray: восстановление конфига — {error:#}");
-                crate::logging::log(&message);
-                errors.push(message);
-            }
-        }
+    } else if let Err(error) = restore_desktop_config(st).await {
+        let message = format!("Xray: восстановление конфига — {error:#}");
+        crate::logging::log(&message);
+        errors.push(message);
     }
 
-    }
-    if xray_wanted && !gateway_allowed {
-        xray_wanted = false;
-    }
     // Ждём, пока движок поднимется (или упадёт).
-    let xray_running = if mode != "off" || desktop.xray_enabled {
+    let xray_should_run = gateway_requested || desktop.xray_enabled;
+    let xray_running = if xray_should_run {
         let port_ok = wait_xray_ready(&ctx.data_dir).await;
         port_ok && st.xr.is_running()
     } else {
         false
     };
-    // В DPI-режиме Xray обязан работать; если не поднялся — не направляем LAN.
-    let gateway_active = gateway_allowed && xray_wanted && xray_running && mode != "off";
+    // Шлюз направляет LAN только если Xray реально поднялся.
+    let gateway_active = gateway_allowed && gateway_requested && xray_running;
 
-    // 3) Firewall + DNS local-домен (нужен и в выключенном режиме для tg.lan).
+    // 3) Firewall + DNS локальных доменов.
     let local_ip = settings.effective_local_ip();
     let lan_if = safe_ifname(&settings.lan_if);
     let domain_names: Vec<String> = st
@@ -167,7 +152,7 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    let nft_active = mode != "off" || desktop.telegram_enabled || !domain_names.is_empty();
+    let nft_active = gateway_requested || desktop.telegram_enabled || !domain_names.is_empty();
     let mut nft_installed = false;
     if nft_active {
         {
@@ -284,26 +269,19 @@ async fn apply_vpn_config(
     bail!("не выбран активный VPN-профиль (добавьте и активируйте Xray-конфиг на вкладке «Каналы»)")
 }
 
-async fn apply_dpi_config(
-    _ctx: &Arc<RouterContext>,
+async fn apply_direct_config(
+    ctx: &Arc<RouterContext>,
     st: &Arc<AppState>,
-    settings: &super::state::RouterSettings,
-    file: &RouterFileState,
-    byedpi_port: u16,
+    dpi_available: bool,
 ) -> Result<()> {
-    let direct_domains = st
-        .store
-        .domain_sets()
-        .map(|sets| sets.direct)
-        .unwrap_or_default();
-    let config = xray_config::build_dpi_config(
-        settings,
-        &direct_domains,
-        (byedpi_port > 0).then_some(byedpi_port),
+    let byedpi_port = ctx.byedpi_port();
+    let config = xray_config::build_direct_config(
+        &st.store,
+        byedpi_port,
+        dpi_available && byedpi_port.is_some(),
     );
     write_xray_config(&st.dir, &config)?;
     let _ = st.xr.restart_and_wait().await;
-    let _ = file;
     Ok(())
 }
 
@@ -509,7 +487,8 @@ async fn setup_firewall(
     ));
     if alias_added {
         script.push_str(&format!(
-            "    iifname \"{lan_if}\" ip daddr {local_ip} tcp dport 80 redirect to :{TG_PAGE_PORT}\n"
+            "    iifname \"{lan_if}\" ip daddr {local_ip} tcp dport 80 redirect to :{}\n",
+            super::lan_page::LOCAL_DOMAINS_PORT
         ));
     }
     if gateway_active {

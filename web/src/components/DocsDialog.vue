@@ -19,7 +19,6 @@ const html = computed(() => {
     mac: docs.value?.readmeMac,
     plugins: docs.value?.plugins,
     telegram: docs.value?.telegram,
-    zapret: docs.value?.zapret,
   }[tab.value]
   if (!text) return ''
   return marked.parse(text, { mangle: false, headerIds: false })
@@ -46,7 +45,6 @@ const fileTabs = {
   'README-MAC.md': 'mac',
   'PLUGINS.md': 'plugins',
   'TELEGRAM.md': 'telegram',
-  'ZAPRET.md': 'zapret',
 }
 
 function onDocClick(event) {
@@ -128,13 +126,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             @click="tab = 'telegram'"
           >
             Telegram
-          </Button>
-          <Button
-            size="sm"
-            :variant="tab === 'zapret' ? 'secondary' : 'ghost'"
-            @click="tab = 'zapret'"
-          >
-            Zapret
           </Button>
         </div>
 

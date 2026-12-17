@@ -354,13 +354,15 @@ async function openLink() {
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <RouterLink
+        <a
           v-if="routerMode && running"
-          to="/tg-lan"
+          href="/share-tg"
+          target="_blank"
+          rel="noopener"
           class="inline-flex h-8 items-center gap-2 rounded-md border border-input bg-background px-3 text-xs font-medium hover:bg-accent"
         >
-          QR-страница tg.lan
-        </RouterLink>
+          Публичная страница /share-tg
+        </a>
         <Button
           v-if="running"
           size="sm"

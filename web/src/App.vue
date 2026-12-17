@@ -20,7 +20,8 @@ const statusQuery = useStatusQuery()
 const s = computed(() => statusQuery.data.value)
 const offline = computed(() => !!statusQuery.error.value)
 const online = computed(() => !offline.value && !!s.value && (s.value.wgUp || s.value.vlessUp))
-const simpleMode = computed(() => s.value?.simpleUi !== false)
+const mobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.matchMedia('(max-width: 640px)').matches
+const simpleMode = computed(() => mobileDevice && s.value?.simpleUi !== false)
 const vpnActive = computed(
   () => online.value && (!simpleMode.value || !!s.value?.systemProxy?.enabled),
 )
@@ -55,10 +56,8 @@ const tabs = computed(() => {
     { label: 'Сайты', to: '/sites' },
     { label: 'Маршрутизация', to: '/routing' },
   )
+  items.push({ label: 'Обход DPI', to: '/dpi' })
   if (plugins.telegram) items.push({ label: 'Telegram', to: '/telegram' })
-  if (routerMode || (plugins.zapret && data?.zapret?.supported)) {
-    items.push({ label: 'Обход DPI', to: '/dpi' })
-  }
   if (routerMode || plugins.localDomains) {
     items.push({ label: 'Локальные домены', to: '/domains/local' })
   }
@@ -159,11 +158,8 @@ function onVisibilityChange() {
 
 function routeAllowed(value) {
   const plugin = value.meta?.plugin
-  if (!plugin) return true
+  if (!plugin || plugin === 'zapret') return true
   if (routerMode) return true
-  if (plugin === 'zapret') {
-    return !!s.value?.plugins?.zapret && s.value?.zapret?.supported !== false
-  }
   return !!s.value?.plugins?.[plugin]
 }
 
@@ -215,15 +211,6 @@ onUnmounted(() => {
             <Button variant="outline" size="sm" @click="docsOpen = true">
               <BookOpen class="h-3.5 w-3.5" />
               Документация
-            </Button>
-            <Button
-              data-testid="simple-toggle"
-              variant="ghost"
-              size="sm"
-              @click="setUiMode(true)"
-            >
-              <Sparkles class="h-3.5 w-3.5" />
-              Простой режим
             </Button>
           </template>
           <Button

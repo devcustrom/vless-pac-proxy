@@ -14,8 +14,6 @@ const routerMode = !!window.__WPC_ROUTER__
 const setupOpen = ref(false)
 const localDomains = computed(() => !!props.s.plugins?.localDomains)
 const telegram = computed(() => !!props.s.plugins?.telegram)
-const zapret = computed(() => !!props.s.plugins?.zapret)
-const zapretSupported = computed(() => props.s.zapret?.supported !== false)
 const autostart = computed(() => !!props.s.autostart)
 const autostartAction = useActionMutation(
   (enabled) => api('/api/autostart', { enabled }),
@@ -43,13 +41,8 @@ const telegramAction = useActionMutation(
   (enabled) => api('/api/plugins', { telegram: enabled }),
   [['status']],
 )
-const zapretAction = useActionMutation(
-  (enabled) => api('/api/plugins', { zapret: enabled }),
-  [['status']],
-)
 const disableLoading = computed(() => disableAction.isLoading.value)
 const telegramLoading = computed(() => telegramAction.isLoading.value)
-const zapretLoading = computed(() => zapretAction.isLoading.value)
 
 const core = computed(() => [
   {
@@ -91,15 +84,6 @@ async function toggleTelegram(value) {
     } else {
       notify(value ? 'Telegram-прокси включён' : 'Telegram-прокси выключен')
     }
-  } catch {
-    /* тост показан */
-  }
-}
-
-async function toggleZapret(value) {
-  try {
-    await zapretAction.mutateAsync(value)
-    notify(value ? 'Обход DPI включён' : 'Обход DPI выключен')
   } catch {
     /* тост показан */
   }
@@ -184,7 +168,7 @@ async function toggleAutoAdd(value) {
         <div class="min-w-0">
           <span class="text-sm font-medium">Локальные домены</span>
           <p class="mt-1 text-xs text-muted-foreground">
-            {{ routerMode ? 'LAN-домены и страница Telegram (tg.lan) по HTTP. Настройки — во вкладке «Локальные домены».' : 'HTTPS-домены, локальный CA и hosts. Настройки — во вкладке «Локальные домены».' }}
+            {{ routerMode ? 'LAN-домены и HTTP reverse proxy по Host. Настройки — во вкладке «Локальные домены».' : 'HTTPS-домены, локальный CA и hosts. Настройки — во вкладке «Локальные домены».' }}
           </p>
         </div>
         <Switch
@@ -205,23 +189,6 @@ async function toggleAutoAdd(value) {
           :model-value="telegram"
           :disabled="telegramLoading"
           @update:model-value="toggleTelegram"
-        />
-      </div>
-
-      <div
-        v-if="zapretSupported"
-        class="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-3"
-      >
-        <div class="min-w-0">
-          <span class="text-sm font-medium">Обход DPI (Zapret)</span>
-          <p class="mt-1 text-xs text-muted-foreground">
-            Zapret 2, каталог стратегий и WinDivert. Настройки — во вкладке «Обход DPI».
-          </p>
-        </div>
-        <Switch
-          :model-value="zapret"
-          :disabled="zapretLoading"
-          @update:model-value="toggleZapret"
         />
       </div>
 

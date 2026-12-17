@@ -181,7 +181,6 @@ async function probe(name) {
                 >
                   https://{{ item.domain }}{{ httpsPort() }}
                 </a>
-                <Badge v-if="routerMode && item.port === 8788" variant="success">Telegram QR</Badge>
                 <span class="text-xs text-muted-foreground">
                   {{ routerMode ? `→ порт ${item.port}` : `→ 127.0.0.1:${item.port}` }}
                 </span>
@@ -222,7 +221,7 @@ async function probe(name) {
       <div v-if="routerMode" class="space-y-1 rounded-lg border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
         <p>
           На NanoPi домены резолвятся в {{ s.router?.settings?.localIp || '192.168.2.254' }} и открываются по HTTP на порту 80.
-          Запись с портом 8788 — страница Telegram с QR-кодом; остальные записи проксируются по Host на указанные порты.
+          Записи проксируются по Host на указанные локальные порты роутера.
         </p>
       </div>
 

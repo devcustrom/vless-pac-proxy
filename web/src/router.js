@@ -35,24 +35,12 @@ const routes = [
     meta: { title: 'Telegram', plugin: 'telegram' },
   },
   {
-    path: '/tg-lan',
-    alias: ['/tg', '/tg.lan'],
-    name: 'tg-lan',
-    component: () => import('./views/TgLanView.vue'),
-    meta: { title: 'Страница tg.lan' },
-  },
-  {
     path: '/dpi',
     name: 'dpi',
     component: () => import('./views/DpiView.vue'),
-    meta: { title: 'Обход DPI', plugin: 'zapret' },
+    meta: { title: 'Обход DPI' },
   },
-  {
-    path: '/dpi/catalog',
-    name: 'catalog',
-    component: () => import('./views/CatalogView.vue'),
-    meta: { title: 'Каталог Zaprett', plugin: 'zapret' },
-  },
+  { path: '/dpi/catalog', redirect: '/dpi' },
   { path: '/domains', redirect: '/domains/local' },
   {
     path: '/domains/local',

@@ -11,7 +11,6 @@ import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
 import Switch from '@/components/ui/Switch.vue'
 import OverflowMenu from '@/components/ui/OverflowMenu.vue'
-import StrategyDialog from '@/components/StrategyDialog.vue'
 import { normalizeDomainQuery } from '@/lib/validators'
 
 const props = defineProps({ s: { type: Object, required: true } })
@@ -24,15 +23,6 @@ const checks = reactive({})
 const bulk = reactive({ running: false, done: 0, total: 0 })
 const filter = ref('all')
 const query = ref('')
-const strategyFor = ref('')
-const z = computed(() => props.s.zapret || {})
-const canGenerate = computed(
-  () =>
-    !!props.s.plugins?.zapret &&
-    !!z.value.supported &&
-    !!z.value.bundleInstalled &&
-    !!z.value.blockcheck,
-)
 
 const FILTERS = [
   { value: 'all', label: 'Все' },
@@ -60,7 +50,7 @@ const VERDICTS = {
   'vpn-helps': 'нужен VPN',
   'direct-only': 'VPN только ухудшает',
   'both-ok': 'работает напрямую',
-  'zapret-helps': 'работает через Zapret',
+  'dpi-helps': 'работает через DPI',
   challenge: 'анти-бот / 403',
   'blocked-everywhere': 'не открывается',
 }
@@ -167,18 +157,6 @@ function bestRouteLabel(item) {
         ? 'VLESS'
         : 'напрямую'
   return item.bestLatencyMs ? `${name} · ${item.bestLatencyMs} мс` : name
-}
-
-function zapretText(item) {
-  if (!item?.zapretSupported) return 'нет'
-  if (!item?.zapretRunning) return 'выкл'
-  return codeText(item.zapret)
-}
-
-function zapretVariant(item) {
-  if (!item?.zapretSupported) return 'outline'
-  if (!item?.zapretRunning) return 'secondary'
-  return codeVariant(item.zapret)
 }
 
 async function runCheck(domain, refreshAfter = true, quiet = false) {
@@ -315,16 +293,6 @@ async function toggleAuto(item, enabled) {
                   <Check class="h-3.5 w-3.5" />
                   {{ checks[item.domain]?.busy ? 'Проверяю…' : 'Проверить' }}
                 </button>
-                <button
-                  v-if="canGenerate"
-                  type="button"
-                  class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent disabled:opacity-50"
-                  :disabled="anyChecking || !!autoBusy || bulk.running"
-                  @click="strategyFor = item.domain"
-                >
-                  <Wand2 class="h-3.5 w-3.5" />
-                  Подобрать стратегии
-                </button>
               </OverflowMenu>
               <div
                 class="flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs"
@@ -354,9 +322,6 @@ async function toggleAuto(item, enabled) {
                 :variant="codeVariant(part.code)"
               >
                 {{ part.label }} {{ codeText(part.code) }}
-              </Badge>
-              <Badge :variant="zapretVariant(checkFor(item.domain))">
-                Zapret {{ zapretText(checkFor(item.domain)) }}
               </Badge>
               <span class="text-muted-foreground">
                 {{ VERDICTS[checkFor(item.domain).verdict] || checkFor(item.domain).verdict }}
@@ -407,12 +372,5 @@ async function toggleAuto(item, enabled) {
         </div>
       </div>
     </div>
-
-    <StrategyDialog
-      :open="!!strategyFor"
-      :domain="strategyFor"
-      :s="s"
-      @close="strategyFor = ''"
-    />
   </Card>
 </template>

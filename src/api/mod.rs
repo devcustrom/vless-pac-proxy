@@ -65,7 +65,6 @@ pub async fn start_services(state: Arc<AppState>) {
     crate::route_auto::migrate_lists(&state);
     crate::route_auto::reconcile_lists(&state);
     crate::route_auto::prune_decisions(&state);
-    crate::zapret::sync_domains(&state, &crate::route_auto::auto_domains(&state));
 
     // движки: скачиваем отсутствующие, затем запускаем супервизор
     if !test_mode {
@@ -104,7 +103,6 @@ pub async fn start_services(state: Arc<AppState>) {
         crate::net::local_proxy::preflight_ports(&state).await;
         crate::net::local_proxy::start(&state);
     }
-    crate::zapret::bundle::recover(&state.dir);
     if state.settings_snapshot().telegram_enabled {
         if let Err(e) = crate::telegram::supervisor::start(&state) {
             wlog!("telegram: автозапуск не удался — {e:#}");
@@ -131,6 +129,7 @@ let app = Router::new()
         .route("/api/status", get(status))
         .route("/proxy.pac", get(pac))
         .route("/api/extra", post(extra))
+        .route("/api/domain-state", post(domain_state_set))
         .route("/api/vless", post(vless))
         .route(
             "/api/xray/configs",
@@ -180,7 +179,7 @@ let app = Router::new()
         .route("/api/hwid", post(hwid_set))
         .route("/api/telegram", get(telegram_get).post(telegram_post))
         .route("/api/telegram/link", post(telegram_link))
-        .route("/api/zapret", get(zapret_get).post(zapret_post))
+        .route("/api/zapret", get(zapret_gone).post(zapret_gone))
         .route("/api/docs", get(docs))
         .route("/api/update", get(update_check))
         .route("/api/update/install", post(update_install))
@@ -264,7 +263,7 @@ async fn plugins_get(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "localDomains": settings.local_domains_enabled || crate::router::is_active(),
         "telegram": settings.telegram_enabled,
-        "zapret": settings.zapret_enabled && crate::zapret::supported(),
+        "zapret": false,
     }))
 }
 
@@ -310,6 +309,14 @@ async fn autostart_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>)
     }
 }
 
+async fn zapret_gone() -> Response {
+    (
+        StatusCode::GONE,
+        Json(json!({ "error": "Плагин Zapret удалён. Используйте единый обход DPI (каталог Zaprett byedpi)." })),
+    )
+        .into_response()
+}
+
 async fn hwid_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let requested = body.get("hwid").and_then(Value::as_str);
     let value = match requested {
@@ -338,28 +345,14 @@ async fn hwid_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> R
 }
 
 async fn plugins_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    // Zapret можно переключать отдельно, без localDomains/telegram.
+    // Zapret-плагин удалён: переключение через /api/plugins больше не поддерживается.
     if body.get("localDomains").is_none() && body.get("telegram").is_none() {
-        if let Some(enabled) = body.get("zapret").and_then(|value| value.as_bool()) {
-            if enabled && !crate::zapret::supported() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "Zapret поддерживается только на Windows" })),
-                )
-                    .into_response();
-            }
-            let result = st
-                .update_settings(|settings| settings.zapret_enabled = enabled)
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            if let Err(e) = result {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e })),
-                )
-                    .into_response();
-            }
-            return Json(crate::zapret::status_json(&st)).into_response();
+        if body.get("zapret").is_some() {
+            return (
+                StatusCode::GONE,
+                Json(json!({ "error": "Zapret удалён; используйте единый обход DPI (каталог Zaprett byedpi)" })),
+            )
+                .into_response();
         }
     }
     // Telegram-плагин можно переключать отдельно, не передавая localDomains.
@@ -1443,7 +1436,6 @@ async fn docs() -> Json<Value> {
         "readmeMac": include_str!("../../README-MAC.md"),
         "plugins": include_str!("../../PLUGINS.md"),
         "telegram": include_str!("../../TELEGRAM.md"),
-        "zapret": include_str!("../../ZAPRET.md"),
     }))
 }
 
@@ -1857,6 +1849,8 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
     let extra = user_domains.extra;
     let direct_domains = user_domains.direct;
     let vpn_only = user_domains.vpn_only;
+    let dpi_domains = user_domains.dpi;
+    let domain_states = st.store.domain_states().unwrap_or_default();
     let (auto_routes, auto_checking) = st
         .auto_routes
         .lock()
@@ -2017,10 +2011,9 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "plugins": {
             "localDomains": settings.local_domains_enabled || crate::router::is_active(),
             "telegram": settings.telegram_enabled,
-            "zapret": settings.zapret_enabled && crate::zapret::supported(),
+            "zapret": false,
         },
         "telegram": crate::telegram::status::status_json(&st),
-        "zapret": crate::zapret::status_json(&st),
         "channels": {
             "wireguard": settings.wireguard_enabled,
             "xray": settings.xray_enabled,
@@ -2045,12 +2038,67 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "extra": extra,
         "directDomains": direct_domains,
         "vpnOnly": vpn_only,
+        "dpiDomains": dpi_domains,
+        "domainStates": domain_states,
         "domainXrayProfiles": st.domain_xray_profiles_snapshot(),
         "checks": checks,
         "visited": visited,
         "visitedTotal": visited_total,
         "router": if crate::router::is_active() { crate::router::status_json(&st) } else { Value::Null },
     }))
+}
+
+async fn domain_state_set(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(domain) = body
+        .get("domain")
+        .and_then(Value::as_str)
+        .and_then(crate::lists::validate_hostname)
+    else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "некорректный домен" }))).into_response();
+    };
+    let mut state = st
+        .store
+        .domain_state(&domain)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::store::DomainState { domain: domain.clone(), ..Default::default() });
+    if body.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+        state.direct_broken = false;
+        state.direct_manual = false;
+        state.dpi_strategy = None;
+        state.dpi_ok = None;
+        state.last_route = None;
+        state.last_error = None;
+        state.last_checked = 0;
+    } else {
+        if let Some(value) = body.get("directBroken").and_then(Value::as_bool) {
+            state.direct_broken = value;
+            state.direct_manual = value;
+        }
+        if let Some(value) = body.get("directManual").and_then(Value::as_bool) {
+            state.direct_manual = value;
+        }
+        if let Some(value) = body.get("probeUrl").and_then(Value::as_str) {
+            let v = value.trim();
+            state.probe_url = if v.is_empty() { None } else { Some(v.to_string()) };
+        }
+        if let Some(value) = body.get("probeExpect").and_then(Value::as_str) {
+            let v = value.trim();
+            state.probe_expect = if v.is_empty() { None } else { Some(v.to_string()) };
+        }
+        if let Some(value) = body.get("dpiStrategy") {
+            state.dpi_strategy = value.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            state.dpi_ok = None;
+        }
+    }
+    if let Err(e) = st.store.save_domain_state(&state) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    crate::router::notify_apply();
+    Json(json!({ "ok": true, "state": state })).into_response()
 }
 
 async fn extra(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
@@ -2083,6 +2131,47 @@ async fn extra(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Resp
         }
         "vpn-only-remove" => {
             next.vpn_only.retain(|item| *item != domain);
+        }
+        "dpi-add" | "dpi-remove" | "route-set" => {
+            match action {
+                "dpi-remove" => { next.dpi.retain(|item| *item != domain); }
+                "route-set" => {
+                    let route = body.get("route").and_then(Value::as_str).unwrap_or("auto");
+                    match route {
+                        "auto" => {
+                            next.direct.retain(|item| *item != domain);
+                            next.dpi.retain(|item| *item != domain);
+                            next.vpn_only.retain(|item| *item != domain);
+                            if !next.extra.contains(&domain) { next.extra.push(domain.clone()); }
+                        }
+                        "direct" => {
+                            next.extra.retain(|item| *item != domain);
+                            next.dpi.retain(|item| *item != domain);
+                            next.vpn_only.retain(|item| *item != domain);
+                            if !next.direct.contains(&domain) { next.direct.push(domain.clone()); }
+                        }
+                        "dpi" => {
+                            next.direct.retain(|item| *item != domain);
+                            next.vpn_only.retain(|item| *item != domain);
+                            if !next.extra.contains(&domain) { next.extra.push(domain.clone()); }
+                            if !next.dpi.contains(&domain) { next.dpi.push(domain.clone()); }
+                        }
+                        "vpn" => {
+                            next.direct.retain(|item| *item != domain);
+                            next.dpi.retain(|item| *item != domain);
+                            if !next.extra.contains(&domain) { next.extra.push(domain.clone()); }
+                            if !next.vpn_only.contains(&domain) { next.vpn_only.push(domain.clone()); }
+                        }
+                        _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "route должен быть auto|direct|dpi|vpn" }))).into_response(),
+                    }
+                }
+                _ => {
+                    next.direct.retain(|item| *item != domain);
+                    next.vpn_only.retain(|item| *item != domain);
+                    if !next.extra.contains(&domain) { next.extra.push(domain.clone()); }
+                    if !next.dpi.contains(&domain) { next.dpi.push(domain.clone()); }
+                }
+            }
         }
         "add" | "remove" | "direct-add" | "route" => {
             let (add, direct_add) = match action {
@@ -2122,7 +2211,7 @@ async fn extra(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Resp
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "error": "action должен быть add|remove|direct-add|direct-remove|vpn-only-add|vpn-only-remove|route"
+                    "error": "action должен быть add|remove|direct-add|direct-remove|vpn-only-add|vpn-only-remove|dpi-add|dpi-remove|route-set|route"
                 })),
             )
                 .into_response();
@@ -2139,8 +2228,8 @@ async fn extra(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Resp
                 .into_response();
         }
     };
-    crate::zapret::sync_domains(&st, &sets.extra);
-    if action == "add" || action == "vpn-only-add" {
+    crate::router::notify_apply();
+    if action == "add" || action == "vpn-only-add" || action == "dpi-add" || action == "route-set" {
         crate::route_auto::spawn_check_one(st.clone(), domain.clone());
     } else if action == "remove" || action == "direct-add" {
         crate::route_auto::remove_decision(&st, &domain);
@@ -2159,6 +2248,7 @@ async fn extra(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Resp
         "extra": sets.extra,
         "direct": sets.direct,
         "vpnOnly": sets.vpn_only,
+        "dpi": sets.dpi,
     }))
     .into_response()
 }
@@ -2402,7 +2492,6 @@ async fn domain_profiles_post(
                         .into_response();
                 }
             };
-            crate::zapret::sync_domains(&st, &sets.extra);
             if let Err(e) = crate::vless::configs::materialize_active(&st.store, &st.dir) {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,

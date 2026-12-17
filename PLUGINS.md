@@ -11,7 +11,6 @@
 | --- | --- | --- |
 | Локальные домены | HTTP :80 / HTTPS :443, SNI, WebSocket, свой CA | `localDomainsEnabled` (по умолчанию `false`) |
 | Telegram-прокси | MTProto → WS/WireGuard/VLESS/direct, tg-ws-proxy sidecar | `telegramEnabled` (по умолчанию `false`) |
-| Zapret | zapret2 + каталог Zaprett, auto blockcheck2, служба Windows, WinDivert | `zapretEnabled` (по умолчанию `false`) |
 | WireGuard-канал | wireproxy, несколько конфигов | `wireguardEnabled` (по умолчанию `true`) |
 | Xray-канал | VLESS/VMess/Trojan/SS | `xrayEnabled` (по умолчанию `true`) |
 | Умный прокси | маршрутизация по доменам на :8081 | всегда включён (ядро) |
@@ -42,28 +41,15 @@ curl -X POST -H "X-WPC: 1" -H "Content-Type: application/json" \
 
 Текущее состояние плагинов есть в `/api/status` → `plugins`.
 
-## Zapret (Windows)
+## Обход DPI (ByeDPI)
 
-Плагин ищет бандл в `<data-dir>/zapret`: основной вариант — zapret2
-(`zapret-winws/winws2.exe` + `winws.exe`, Lua, blockcheck2). Старый Flowseal v1
-(`bin/winws.exe`, `general*.bat`) ещё поддерживается, если уже установлен.
-Бандл скачивается кнопкой в панели (URL и sha256 закреплены) либо кладётся
-вручную. Читает `preset2*.cmd` и извлекает аргументы движка (сами `.bat`
-не исполняются). Служба `wireproxy-zapret` создаётся через UAC, после чего
-запуск/остановка доступны из панели без UAC. Можно выбрать сразу несколько
-пресетов: они объединяются в одну службу с профилями через `--new`, а общие
-`--wf-*`/`--lua-init` дедуплицируются. Для zapret2 доступен автоподбор стратегии
-через blockcheck2 с автоматической установкой результата. Внешний каталог
-Zaprett (`index.json`, стратегии, списки, ipsets, bin) загружается по запросу с
-проверкой sha256; элементы не входят в поставку. `nfqws`-стратегии каталога
-запускаются через `winws.exe` из бандла zapret2. API:
-`GET /api/zapret`, `POST /api/zapret` (`download`, `install` с массивом
-`presets`, `remove`, `start`, `stop`, `probe`, `auto-tune`,
-`generate-strategies`, `apply-strategy`, `save-strategy`, `catalog-status`,
-`catalog-refresh`, `catalog-download`, `catalog-download-all`, `catalog-preview`,
-`catalog-apply`, `catalog-select`, `catalog-test`, `catalog-test-reset`,
-`open-folder`).
-Подробнее — [ZAPRET.md](ZAPRET.md).
+Отдельный плагин Zapret удалён. Обход DPI — часть ядра: единый каталог
+стратегий Zaprett `byedpi`, движок `ciadpi` (ByeDPI) через платформенный
+адаптер, автоподбор под проблемный домен и глобальный fallback. Включается
+глобальным выключателем `dpiEnabled` во вкладке «Обход DPI» / конфиге роутера;
+ручной выбор стратегии из основного UI убран. API `/api/zapret` отвечает `410
+Gone`. Подробности — [docs/PRODUCT.md](docs/PRODUCT.md) и
+[docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 ## Telegram-прокси
 

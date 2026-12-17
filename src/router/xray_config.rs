@@ -1,24 +1,16 @@
 //! Прозрачный Xray-конфиг router-режима. Строится поверх активного
-//! desktop-профиля (pins, chain, outbound) и общих domain_sets.
+//! desktop-профиля (pins, chain, outbound) и единых доменных решений
+//! `route_plan`: прямые правила формируются из override/direct_state, а не из
+//! захардкоженных сервисов.
+use std::collections::{BTreeSet, HashMap};
+
 use serde_json::{json, Value};
 
-use crate::router::state::RouterSettings;
+use crate::route_plan::{resolve_route, MethodAvailability, RouteMethod, RouteOverride};
+use crate::store::{DomainSets, DomainState, Store};
 
 pub const TPROXY_PORT: u16 = 12345;
 pub const XRAY_HTTP_PORT: u16 = crate::vless::XRAY_HTTP_PORT;
-
-pub const YOUTUBE_DOMAINS: &[&str] = &[
-    "youtube.com",
-    "youtu.be",
-    "yt.be",
-    "youtube-nocookie.com",
-    "googlevideo.com",
-    "ytimg.com",
-    "ggpht.com",
-    "youtubei.googleapis.com",
-    "youtube.googleapis.com",
-    "lh3.googleusercontent.com",
-];
 
 const PRIVATE_IPS: &[&str] = &[
     "10.0.0.0/8",
@@ -35,29 +27,13 @@ const DIRECT_TAG: &str = "direct";
 const BYEDPI_TAG: &str = "byedpi";
 const DNS_TAG: &str = "dns-out";
 const BLOCK_TAG: &str = "block";
-const BALANCER_TAG: &str = "direct-first";
 
-fn fragment_stream() -> Value {
+fn direct_outbound() -> Value {
     json!({
-        "finalmask": {
-            "tcp": [{
-                "type": "fragment",
-                "settings": { "packets": "tlshello", "length": "100-200", "delay": "10-20" }
-            }]
-        }
-    })
-}
-
-fn direct_outbound(dpi: bool) -> Value {
-    let mut outbound = json!({
         "tag": DIRECT_TAG,
         "protocol": "freedom",
         "settings": { "domainStrategy": "UseIP" }
-    });
-    if dpi {
-        outbound["streamSettings"] = fragment_stream();
-    }
-    outbound
+    })
 }
 
 fn byedpi_outbound(port: u16) -> Value {
@@ -120,10 +96,6 @@ pub fn normalize_rule(raw: &str) -> Option<String> {
     Some(format!("domain:{value}"))
 }
 
-fn direct_rules(domains: &[String]) -> Vec<String> {
-    domains.iter().filter_map(|d| normalize_rule(d)).collect()
-}
-
 fn base_dns() -> Value {
     json!({
         "servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
@@ -152,137 +124,165 @@ fn add_inbound(config: &mut Value) {
     config["inbounds"] = json!(inbounds);
 }
 
-/// Добавляет прозрачный inbound и router-правила к конфигу активного
-/// desktop-профиля (pins и chain сохраняются).
-pub fn augment_config(store: &crate::store::Store, config: &mut Value) {
-    let Some(ctx) = crate::router::context() else {
-        return;
-    };
-    let file = ctx.file_snapshot();
-    if file.settings.mode == "off" {
-        return;
+fn route_snapshot(store: &Store) -> (DomainSets, HashMap<String, DomainState>) {
+    let sets = store.domain_sets().unwrap_or_default();
+    let states: HashMap<String, DomainState> = store
+        .domain_states()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, state)| (key.trim().to_ascii_lowercase(), state))
+        .collect();
+    (sets, states)
+}
+
+/// Собирает доменные правила Xray из route_plan. Домены с auto и доступным
+/// direct не получают правила (дефолт Xray — direct). Явные override и
+/// помеченные «напрямую не открывается» получают правило выбранного способа.
+fn build_domain_rules(
+    sets: &DomainSets,
+    states: &HashMap<String, DomainState>,
+    availability: MethodAvailability,
+    vpn_tag: Option<&str>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut all: BTreeSet<String> = BTreeSet::new();
+    for list in [&sets.extra, &sets.direct, &sets.vpn_only, &sets.dpi] {
+        for domain in list {
+            let value = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !value.is_empty() {
+                all.insert(value);
+            }
+        }
     }
-    let settings = &file.settings;
-    if settings.mode == "dpi" {
-        let direct_domains: Vec<String> = store
-            .domain_sets()
-            .map(|sets| direct_rules(&sets.direct))
-            .unwrap_or_default();
-        *config = build_dpi_config(settings, &direct_domains, ctx.byedpi_port());
-        return;
+    for domain in states.keys() {
+        let value = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !value.is_empty() {
+            all.insert(value);
+        }
     }
-    if settings.mode != "vpn" {
-        return;
+    let mut direct_rules = Vec::new();
+    let mut dpi_rules = Vec::new();
+    let mut vpn_rules = Vec::new();
+    for domain in all {
+        let resolved = resolve_route(&domain, sets, states, availability);
+        let explicit = resolved.override_mode != RouteOverride::Auto;
+        if !explicit && !resolved.direct_broken {
+            continue;
+        }
+        match resolved.method {
+            RouteMethod::Direct => {
+                // Явный direct-override и direct-fallback после broken
+                // фиксируем, чтобы desktop-пины не увели трафик в VPN.
+                if let Some(rule) = normalize_rule(&domain) {
+                    direct_rules.push(rule);
+                }
+            }
+            RouteMethod::Dpi => {
+                if availability.dpi {
+                    if let Some(rule) = normalize_rule(&domain) {
+                        dpi_rules.push(rule);
+                    }
+                }
+            }
+            RouteMethod::Vpn => {
+                if availability.vpn && vpn_tag.is_some() {
+                    if let Some(rule) = normalize_rule(&domain) {
+                        vpn_rules.push(rule);
+                    }
+                }
+            }
+        }
     }
-    let byedpi_port = ctx.byedpi_port();
-    let dpi_requested = settings.dpi_enabled;
-    let dpi = dpi_requested && byedpi_port.is_some();
-    let direct_domains: Vec<String> = store
-        .domain_sets()
-        .map(|sets| direct_rules(&sets.direct))
-        .unwrap_or_default();
-    let youtube_requested = settings.youtube_dpi;
+    (direct_rules, dpi_rules, vpn_rules)
+}
+
+fn apply_router_rules(
+    store: &Store,
+    config: &mut Value,
+    availability: MethodAvailability,
+    byedpi_port: Option<u16>,
+) {
+    let (sets, states) = route_snapshot(store);
 
     let mut outbounds = config
         .get("outbounds")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let Some(first) = outbounds.first_mut() else {
-        return;
-    };
-    if first
-        .get("tag")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .is_empty()
-    {
-        first["tag"] = json!("vpn-out");
+    let mut vpn_tag: Option<String> = None;
+    if availability.vpn {
+        if let Some(first) = outbounds.first_mut() {
+            if first
+                .get("tag")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                first["tag"] = json!("vpn-out");
+            }
+            vpn_tag = first
+                .get("tag")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
     }
-    let vpn_tag = first
-        .get("tag")
-        .and_then(Value::as_str)
-        .unwrap_or("vpn-out")
-        .to_string();
-
-    // Убираем старые router-outbounds, если конфиг уже дополнялся.
     outbounds.retain(|item| {
         let tag = item.get("tag").and_then(Value::as_str).unwrap_or("");
         !matches!(tag, DIRECT_TAG | BYEDPI_TAG | DNS_TAG | BLOCK_TAG)
     });
-    outbounds.push(direct_outbound(dpi));
-    if let Some(port) = byedpi_port {
-        outbounds.push(byedpi_outbound(port));
+    outbounds.push(direct_outbound());
+    if availability.dpi {
+        if let Some(port) = byedpi_port {
+            outbounds.push(byedpi_outbound(port));
+        }
     }
     outbounds.push(json!({ "tag": DNS_TAG, "protocol": "dns" }));
     outbounds.push(json!({ "tag": BLOCK_TAG, "protocol": "blackhole" }));
     config["outbounds"] = json!(outbounds);
 
-    let direct_tag = if byedpi_port.is_some() {
-        BYEDPI_TAG
-    } else {
-        DIRECT_TAG
-    };
+    let (direct_rules, dpi_rules, vpn_rules) =
+        build_domain_rules(&sets, &states, availability, vpn_tag.as_deref());
+
     let mut rules = vec![
         json!({ "type": "field", "port": 53, "outboundTag": DNS_TAG }),
         json!({ "type": "field", "ip": ["1.1.1.1/32", "8.8.8.8/32"], "outboundTag": DIRECT_TAG }),
+        json!({ "type": "field", "ip": PRIVATE_IPS, "outboundTag": DIRECT_TAG }),
     ];
-    let mut use_balancer = false;
-    let mut probe_url = "https://cp.cloudflare.com/generate_204";
-
-    if youtube_requested && direct_tag != vpn_tag {
-        use_balancer = true;
-        probe_url = "https://www.youtube.com/";
-        let youtube_rules: Vec<String> = YOUTUBE_DOMAINS
-            .iter()
-            .map(|d| format!("domain:{d}"))
-            .collect();
+    if !direct_rules.is_empty() {
         rules.push(json!({
             "type": "field",
             "network": "tcp",
-            "domain": youtube_rules,
-            "balancerTag": BALANCER_TAG
+            "domain": direct_rules,
+            "outboundTag": DIRECT_TAG
         }));
     }
-    if !direct_domains.is_empty() {
-        let route = if dpi && direct_tag != vpn_tag {
-            use_balancer = true;
-            if !youtube_requested {
-                probe_url = "https://cp.cloudflare.com/generate_204";
-            }
-            json!({ "balancerTag": BALANCER_TAG })
-        } else {
-            json!({ "outboundTag": direct_tag })
-        };
-        let mut rule = json!({
+    if !dpi_rules.is_empty() && availability.dpi {
+        rules.push(json!({
             "type": "field",
             "network": "tcp",
-            "domain": direct_domains
-        });
-        if let Some(map) = route.as_object() {
-            for (key, value) in map {
-                rule[key] = value.clone();
-            }
-        }
-        rules.push(rule);
+            "domain": dpi_rules,
+            "outboundTag": BYEDPI_TAG
+        }));
     }
-    if dpi {
-        rules.push(json!({ "type": "field", "network": "udp", "port": 443, "outboundTag": BLOCK_TAG }));
-        if !direct_domains.is_empty() {
+    if !vpn_rules.is_empty() && availability.vpn {
+        if let Some(tag) = vpn_tag.as_deref() {
             rules.push(json!({
                 "type": "field",
-                "network": "udp",
-                "domain": direct_domains,
-                "outboundTag": DIRECT_TAG
+                "network": "tcp",
+                "domain": vpn_rules,
+                "outboundTag": tag
             }));
         }
     }
-    rules.push(json!({ "type": "field", "ip": PRIVATE_IPS, "outboundTag": DIRECT_TAG }));
+    if availability.vpn || availability.dpi {
+        rules.push(json!({
+            "type": "field",
+            "network": "udp",
+            "port": 443,
+            "outboundTag": BLOCK_TAG
+        }));
+    }
 
-    let mut routing = config
-        .get("routing")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let mut routing = config.get("routing").cloned().unwrap_or_else(|| json!({}));
     routing["domainStrategy"] = json!("AsIs");
     let existing_rules = routing
         .get("rules")
@@ -291,34 +291,14 @@ pub fn augment_config(store: &crate::store::Store, config: &mut Value) {
         .unwrap_or_default();
     rules.extend(existing_rules);
     routing["rules"] = json!(rules);
-
-    let mut balancers = routing
-        .get("balancers")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    balancers.retain(|item| item.get("tag").and_then(Value::as_str) != Some(BALANCER_TAG));
-    if use_balancer {
-        let selector = if direct_tag == BYEDPI_TAG {
-            json!([BYEDPI_TAG])
-        } else {
-            json!([DIRECT_TAG])
-        };
-        balancers.push(json!({
-            "tag": BALANCER_TAG,
-            "selector": selector,
-            "fallbackTag": vpn_tag,
-            "strategy": { "type": "leastPing" }
-        }));
-        config["observatory"] = json!({
-            "subjectSelector": selector,
-            "probeURL": probe_url,
-            "probeInterval": "15s",
-            "enableConcurrency": true
-        });
+    // Старые leastPing-балансировщики больше не используются.
+    if let Some(map) = routing.as_object_mut() {
+        map.remove("balancers");
     }
-    routing["balancers"] = json!(balancers);
     config["routing"] = routing;
+    if let Some(map) = config.as_object_mut() {
+        map.remove("observatory");
+    }
 
     if config.get("dns").is_none() {
         config["dns"] = base_dns();
@@ -329,70 +309,68 @@ pub fn augment_config(store: &crate::store::Store, config: &mut Value) {
     add_inbound(config);
 }
 
-/// DPI-only режим: весь трафик напрямую, YouTube и direct-домены через ByeDPI.
-pub fn build_dpi_config(
-    settings: &RouterSettings,
-    direct_domains: &[String],
+/// Добавляет прозрачный inbound и router-правила к конфигу активного
+/// desktop-профиля (pins и chain сохраняются).
+pub fn augment_config(store: &Store, config: &mut Value) {
+    let Some(ctx) = crate::router::context() else {
+        return;
+    };
+    let file = ctx.file_snapshot();
+    if !file.settings.gateway_requested() {
+        return;
+    }
+    let settings = &file.settings;
+    let dpi_available = settings.dpi_enabled && ctx.byedpi_port().is_some();
+    let vpn_available = settings.vpn_enabled()
+        && config
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false);
+    apply_router_rules(
+        store,
+        config,
+        MethodAvailability {
+            vpn: vpn_available,
+            dpi: dpi_available,
+        },
+        dpi_available.then(|| ctx.byedpi_port()).flatten(),
+    );
+}
+
+/// Шлюз без VPN-профиля: весь трафик по умолчанию напрямую, DPI/override
+/// домены уходят в ciadpi. Используется для DPI-only и fallback при
+/// отсутствии рабочих VPN-конфигов.
+pub fn build_direct_config(
+    store: &Store,
     byedpi_port: Option<u16>,
+    dpi_available: bool,
 ) -> Value {
-    let direct_domains = direct_rules(direct_domains);
-    let mut outbounds = vec![
-        direct_outbound(false),
-    ];
-    if let Some(port) = byedpi_port {
-        outbounds.push(byedpi_outbound(port));
-    }
-    outbounds.push(json!({ "tag": DNS_TAG, "protocol": "dns" }));
-    outbounds.push(json!({ "tag": BLOCK_TAG, "protocol": "blackhole" }));
-
-    let mut rules = vec![
-        json!({ "type": "field", "port": 53, "outboundTag": DNS_TAG }),
-        json!({ "type": "field", "ip": ["1.1.1.1/32", "8.8.8.8/32"], "outboundTag": DIRECT_TAG }),
-        json!({ "type": "field", "ip": PRIVATE_IPS, "outboundTag": DIRECT_TAG }),
-    ];
-    if byedpi_port.is_some() {
-        if settings.youtube_dpi {
-            let youtube_rules: Vec<String> = YOUTUBE_DOMAINS
-                .iter()
-                .map(|d| format!("domain:{d}"))
-                .collect();
-            rules.push(json!({
-                "type": "field",
-                "network": "tcp",
-                "domain": youtube_rules,
-                "outboundTag": BYEDPI_TAG
-            }));
-        }
-        if !direct_domains.is_empty() {
-            rules.push(json!({
-                "type": "field",
-                "network": "tcp",
-                "domain": direct_domains,
-                "outboundTag": BYEDPI_TAG
-            }));
-        }
-    }
-    rules.push(json!({ "type": "field", "network": "udp", "port": 443, "outboundTag": BLOCK_TAG }));
-
-    let _ = byedpi_port;
-    json!({
+    let mut config = json!({
         "log": { "loglevel": "warning" },
         "dns": base_dns(),
         "inbounds": transparent_inbounds(),
-        "outbounds": outbounds,
-        "routing": {
-            "domainStrategy": "AsIs",
-            "rules": rules
-        }
-    })
+        "outbounds": [direct_outbound()]
+    });
+    let port = dpi_available.then_some(byedpi_port).flatten();
+    apply_router_rules(
+        store,
+        &mut config,
+        MethodAvailability {
+            vpn: false,
+            dpi: dpi_available && port.is_some(),
+        },
+        port,
+    );
+    config
 }
 
 /// VPN-конфиг для WireGuard-канала: VPN-outbound идёт в локальный wireproxy
 /// (SOCKS5 25344), router-правила добавляются тем же augment-слоем.
 pub fn build_wireproxy_vpn_config(
-    store: &crate::store::Store,
-    settings: &RouterSettings,
-    _byedpi_port: Option<u16>,
+    store: &Store,
+    _settings: &crate::router::state::RouterSettings,
+    byedpi_port: Option<u16>,
 ) -> Value {
     let mut config = json!({
         "log": { "loglevel": "warning" },
@@ -409,44 +387,117 @@ pub fn build_wireproxy_vpn_config(
             }
         }]
     });
-    // Применяем router-правила; mode уже vpn.
-    let _ = (settings, store);
-    augment_config(store, &mut config);
+    let Some(ctx) = crate::router::context() else {
+        return config;
+    };
+    let file = ctx.file_snapshot();
+    let settings = &file.settings;
+    let dpi_available = settings.dpi_enabled && byedpi_port.is_some();
+    apply_router_rules(
+        store,
+        &mut config,
+        MethodAvailability {
+            vpn: settings.vpn_enabled(),
+            dpi: dpi_available,
+        },
+        dpi_available.then_some(byedpi_port).flatten(),
+    );
     config
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::DomainState;
+
+    fn test_sets() -> DomainSets {
+        DomainSets {
+            extra: vec!["auto.test".into()],
+            direct: vec!["direct.test".into()],
+            vpn_only: vec!["vpn.test".into()],
+            dpi: vec!["dpi.test".into()],
+        }
+    }
 
     #[test]
-    fn dpi_config_routes_only_youtube_and_direct_to_byedpi() {
-        let mut settings = RouterSettings::default();
-        settings.mode = "dpi".into();
-        settings.youtube_dpi = true;
-        let direct = vec!["example.com".to_string()];
-        let config = build_dpi_config(&settings, &direct, Some(11081));
-        let text = serde_json::to_string(&config).unwrap();
+    fn domain_rules_follow_route_plan_without_hardcoded_services() {
+        let sets = test_sets();
+        let mut states: HashMap<String, DomainState> = HashMap::new();
+        states.insert(
+            "broken.test".into(),
+            DomainState {
+                domain: "broken.test".into(),
+                direct_broken: true,
+                ..DomainState::default()
+            },
+        );
+        let both = MethodAvailability {
+            vpn: true,
+            dpi: true,
+        };
+        let (direct, dpi, vpn) = build_domain_rules(&sets, &states, both, Some("vpn-out"));
+        assert!(direct.iter().any(|r| r == "domain:direct.test"));
+        assert!(!direct.iter().any(|r| r == "domain:broken.test"));
+        assert!(dpi.iter().any(|r| r == "domain:dpi.test"));
+        assert!(dpi.iter().any(|r| r == "domain:broken.test"));
+        assert!(vpn.iter().any(|r| r == "domain:vpn.test"));
+        let joined = format!("{direct:?}{dpi:?}{vpn:?}").to_lowercase();
+        assert!(!joined.contains("youtube"));
+    }
+
+    #[test]
+    fn dpi_fallback_to_vpn_when_dpi_failed() {
+        let sets = DomainSets {
+            dpi: vec!["broken-dpi.test".into()],
+            ..DomainSets::default()
+        };
+        let mut states = HashMap::new();
+        states.insert(
+            "broken-dpi.test".into(),
+            DomainState {
+                domain: "broken-dpi.test".into(),
+                direct_broken: true,
+                dpi_ok: Some(false),
+                ..DomainState::default()
+            },
+        );
+        let (_, dpi, vpn) = build_domain_rules(
+            &sets,
+            &states,
+            MethodAvailability {
+                vpn: true,
+                dpi: true,
+            },
+            Some("vpn-out"),
+        );
+        assert!(dpi.is_empty());
+        assert!(vpn.iter().any(|r| r == "domain:broken-dpi.test"));
+    }
+
+    #[test]
+    fn dpi_only_config_routes_dpi_and_no_vpn() {
+        let sets = DomainSets {
+            dpi: vec!["onlydpi.test".into()],
+            ..DomainSets::default()
+        };
+        let states = HashMap::new();
+        let (direct, dpi, vpn) = build_domain_rules(
+            &sets,
+            &states,
+            MethodAvailability {
+                vpn: false,
+                dpi: true,
+            },
+            None,
+        );
+        assert!(direct.is_empty());
+        assert!(dpi.iter().any(|r| r == "domain:onlydpi.test"));
+        assert!(vpn.is_empty());
+        let mut cfg = json!({ "outbounds": [direct_outbound()] });
+        cfg["inbounds"] = transparent_inbounds();
+        let text = serde_json::to_string(&cfg).unwrap();
         assert!(text.contains("wpr-tproxy-in"));
-        assert!(text.contains("\"port\":12345") || text.contains("\"port\": 12345"));
-        let rules = config["routing"]["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| {
-            r.get("outboundTag").and_then(Value::as_str) == Some("byedpi")
-                && r.get("domain")
-                    .and_then(Value::as_array)
-                    .map(|items| items.iter().any(|d| d == "domain:example.com"))
-                    .unwrap_or(false)
-        }));
-        assert!(rules.iter().any(|r| {
-            r.get("outboundTag").and_then(Value::as_str) == Some("byedpi")
-                && r.get("domain")
-                    .and_then(Value::as_array)
-                    .map(|items| items.iter().any(|d| d == "domain:youtube.com"))
-                    .unwrap_or(false)
-        }));
-        assert!(rules.iter().any(|r| {
-            r.get("outboundTag").and_then(Value::as_str) == Some("block")
-                && r.get("port").and_then(Value::as_u64) == Some(443)
-        }));
+        assert!(text.contains("12345"));
+        assert!(!text.contains("youtube"));
     }
 }

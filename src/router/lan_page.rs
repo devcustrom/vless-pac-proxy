@@ -1,6 +1,5 @@
-//! LAN HTTP-роутер локальных доменов (порт 8788, redirect с `.254:80`):
-//! `tg.lan` (или любой домен, указывающий на 8788) отдаёт страницу Telegram
-//! с QR, остальные записи из локальных доменов проксируются на свои порты.
+//! Внутренний LAN HTTP reverse proxy локальных доменов (`0.0.0.0:18788`,
+//! redirect с `.254:80`) и публичная страница Telegram для `/share-tg`.
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8,14 +7,18 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::state::AppState;
 
-use super::runtime::TG_PAGE_PORT;
+/// Внутренний порт LAN reverse proxy локальных доменов.
+/// Наружу WAN не публикуется; LAN-клиенты попадают на него через nft redirect
+/// `.254:80` (и напрямую на внутренний порт как на технический reverse-proxy).
+pub const LOCAL_DOMAINS_PORT: u16 = 18788;
 
 const HEAD_LIMIT: usize = 65536;
 
-pub(crate) fn telegram_page_data(st: &Arc<AppState>) -> serde_json::Value {
-    use serde_json::json;
+/// Standalone HTML публичной страницы панели `/share-tg`: QR и ссылка при
+/// включённом/работающем Telegram-прокси, иначе «недоступен» без секрета.
+pub fn telegram_page_html(st: &Arc<AppState>) -> String {
     let Some(ctx) = crate::router::context() else {
-        return json!({ "running": false, "enabled": false, "error": "router mode disabled" });
+        return "router mode disabled".into();
     };
     let file = ctx.file_snapshot();
     let settings = st.settings_snapshot();
@@ -26,18 +29,14 @@ pub(crate) fn telegram_page_data(st: &Arc<AppState>) -> serde_json::Value {
         settings.telegram_port
     };
     let running = status.tgws_running && settings.telegram_enabled;
-    let domains = st
-        .local_domains
-        .lock()
-        .map(|list| list.clone())
-        .unwrap_or_default();
-    let telegram_domain = domains
-        .iter()
-        .find(|item| item.port == TG_PAGE_PORT)
-        .map(|item| item.domain.clone());
-    let domain_label = telegram_domain
-        .clone()
-        .unwrap_or_else(|| file.settings.effective_local_ip());
+    let lan_ip = html_escape(file.settings.lan_ip.trim());
+    if !running {
+        return r#"<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Telegram-прокси недоступен</title>
+<style>body{font-family:system-ui,sans-serif;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}main{max-width:460px;background:#171a21;border:1px solid #2b303a;border-radius:20px;padding:28px;text-align:center}p{color:#9aa4b2;line-height:1.5}</style></head>
+<body><main><h1>Telegram-прокси недоступен</h1><p>Прокси выключен или не запущен. Откройте панель Wireproxy и включите Telegram-прокси во вкладке «Telegram».</p></main></body></html>"#.to_string();
+    }
     let link = crate::telegram::link::build_link(
         file.settings.lan_ip.trim(),
         port,
@@ -56,50 +55,15 @@ pub(crate) fn telegram_page_data(st: &Arc<AppState>) -> serde_json::Value {
     } else {
         link.clone()
     };
-    let qr_svg = qr_svg(&universal);
-    let domain_url = telegram_domain
-        .as_ref()
-        .map(|domain| format!("http://{domain}"));
-    json!({
-        "running": running,
-        "enabled": settings.telegram_enabled,
-        "host": file.settings.lan_ip.trim(),
-        "port": port,
-        "domain": telegram_domain,
-        "domainLabel": domain_label,
-        "domainUrl": domain_url,
-        "ipUrl": format!("http://{}", file.settings.effective_local_ip()),
-        "link": link,
-        "universalLink": universal,
-        "qrSvg": qr_svg,
-    })
-}
-
-pub fn telegram_page_html(st: &Arc<AppState>) -> String {
-    let data = telegram_page_data(st);
-    let running = data["running"].as_bool().unwrap_or(false);
-    let domain = html_escape(data["domainLabel"].as_str().unwrap_or(""));
-    let lan_ip = html_escape(data["host"].as_str().unwrap_or(""));
-    if !running {
-        return format!(
-            r#"<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Telegram-прокси · {domain}</title>
-<style>body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}}main{{max-width:460px;background:#171a21;border:1px solid #2b303a;border-radius:20px;padding:28px;text-align:center}}p{{color:#9aa4b2;line-height:1.5}}</style></head>
-<body><main><h1>Telegram-прокси выключен</h1><p>Откройте панель Wireproxy Router на {lan_ip} и включите Telegram-прокси.</p></main></body></html>"#
-        );
-    }
-    let escaped_link = html_escape(data["link"].as_str().unwrap_or(""));
-    let escaped_universal = html_escape(data["universalLink"].as_str().unwrap_or(""));
-    let port = data["port"].as_u64().unwrap_or(0);
-    let qr = data["qrSvg"]
-        .as_str()
+    let escaped_link = html_escape(&link);
+    let escaped_universal = html_escape(&universal);
+    let qr = qr_svg(&universal)
         .map(|svg| format!(r#"<div class="qr">{svg}</div>"#))
         .unwrap_or_default();
     format!(
         r#"<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Telegram-прокси · {domain}</title>
+<title>Telegram-прокси</title>
 <style>body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}}main{{max-width:480px;width:100%;background:#171a21;border:1px solid #2b303a;border-radius:20px;padding:28px;text-align:center}}h1{{font-size:22px;margin:0 0 8px}}p{{color:#9aa4b2;line-height:1.5;margin:8px 0 16px}}.qr{{background:#fff;border-radius:18px;padding:12px;display:inline-flex;margin:2px auto 14px;box-shadow:0 8px 24px rgba(0,0,0,.35)}}.qr svg{{display:block;width:220px;height:220px}}a.btn{{display:block;background:#2ea6ff;color:#001018;text-decoration:none;font-weight:700;padding:16px 20px;border-radius:14px;font-size:18px}}code{{display:block;word-break:break-all;background:#0f1115;border-radius:12px;padding:12px;color:#c7d1df;font-size:12px;margin-top:16px}}.hint{{font-size:13px;color:#7c8796;margin-top:14px}}</style></head>
 <body><main>
 <h1>Telegram-прокси на NanoPi</h1>
@@ -108,13 +72,14 @@ pub fn telegram_page_html(st: &Arc<AppState>) -> String {
 <a class="btn" id="add" href="{escaped_link}">Добавить прокси в Telegram</a>
 <p class="hint">На компьютере нажмите кнопку, на телефоне — отсканируйте QR. Ссылка также скопирована ниже.</p>
 <code id="link">{escaped_universal}</code>
-<p class="hint">Сервер: {lan_ip} · порт: {port} · домен: {domain}</p>
+<p class="hint">Сервер: {lan_ip} · порт: {port}</p>
 </main></body></html>"#
     )
 }
 
 fn qr_svg(data: &str) -> Option<String> {
-    let code = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::M).ok()?;
+    let code =
+        qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::M).ok()?;
     let image = code
         .render::<qrcode::render::svg::Color>()
         .min_dimensions(240, 240)
@@ -149,7 +114,7 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener) {
                 });
             }
             Err(error) => {
-                crate::wlog!("router: LAN-страница accept — {error}");
+                crate::wlog!("router: LAN-домены accept — {error}");
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
@@ -166,7 +131,7 @@ async fn handle_client(mut stream: TcpStream, st: Arc<AppState>) {
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let target = parts.next().unwrap_or("/").to_string();
-    let version = parts.next().unwrap_or("HTTP/1.1");
+    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
     let mut host = String::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
@@ -186,27 +151,19 @@ async fn handle_client(mut stream: TcpStream, st: Arc<AppState>) {
         .iter()
         .find(|item| item.domain.eq_ignore_ascii_case(&host))
     {
-        if entry.port != TG_PAGE_PORT {
-            proxy_http(&mut stream, &method, &target, version, &head, &rest, &host, entry.port).await;
-            return;
-        }
-    }
-    // tg.lan, IP-адрес роутера или неизвестный Host — страница Telegram с QR.
-    if method != "GET" && method != "HEAD" {
-        let _ = stream
-            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await;
+        proxy_http(
+            &mut stream, &method, &target, &version, &head, &rest, &host, entry.port,
+        )
+        .await;
         return;
     }
-    let body = telegram_page_html(&st);
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+    let body = format!("local domain not configured: {host}");
+    let response = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
     );
-    let _ = stream.write_all(head.as_bytes()).await;
-    if method != "HEAD" {
-        let _ = stream.write_all(body.as_bytes()).await;
-    }
+    let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
 }
 
@@ -242,12 +199,7 @@ async fn proxy_http(
         Err(_) => {
             let body = format!("upstream localhost:{port} timeout");
             let response = format!(
-                "HTTP/1.1 502 Bad Gateway
-Content-Type: text/plain; charset=utf-8
-Content-Length: {}
-Connection: close
-
-{}",
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -264,7 +216,7 @@ Connection: close
         return;
     }
     let _ = tokio::io::copy_bidirectional(stream, &mut upstream).await;
-    let _ = version;
+    let _ = (version, target);
 }
 
 fn normalize_host(raw: &str) -> String {

@@ -12,9 +12,13 @@ object AppSettings {
     private const val PREFS = "wireproxy_settings"
     private var prefs: android.content.SharedPreferences? = null
 
+    var vpnEnabled by mutableStateOf(true)
+        private set
     var dpiEnabled by mutableStateOf(true)
         private set
     var dpiMode by mutableStateOf("strategy-yt-new-fix")
+        private set
+    var autoStrategy by mutableStateOf(true)
         private set
     var directDomains by mutableStateOf("")
         private set
@@ -27,7 +31,9 @@ object AppSettings {
         if (prefs != null) return
         prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val store = prefs ?: return
+        vpnEnabled = store.getBoolean("vpn", true)
         dpiEnabled = store.getBoolean("dpi", true)
+        autoStrategy = store.getBoolean("auto_strategy", true)
         val storedMode = store.getString("dpi_mode", null)
         dpiMode = when (storedMode) {
             null, "medium" -> "strategy-yt-new-fix"
@@ -39,6 +45,11 @@ object AppSettings {
             .map(String::trim)
             .filter(String::isNotEmpty)
             .toSet()
+    }
+
+    fun updateVpn(enabled: Boolean) {
+        vpnEnabled = enabled
+        persist()
     }
 
     fun updateDpi(enabled: Boolean) {
@@ -57,6 +68,11 @@ object AppSettings {
         persist()
     }
 
+    fun updateAutoStrategy(enabled: Boolean) {
+        autoStrategy = enabled
+        persist()
+    }
+
     fun updateExcludedPackages(packages: Set<String>) {
         excludedPackages = packages
         persist()
@@ -71,7 +87,9 @@ object AppSettings {
 
     private fun persist() {
         prefs?.edit()
+            ?.putBoolean("vpn", vpnEnabled)
             ?.putBoolean("dpi", dpiEnabled)
+            ?.putBoolean("auto_strategy", autoStrategy)
             ?.putString("dpi_mode", dpiMode)
             ?.putString("direct_domains", directDomains)
             ?.putString("excluded_packages", excludedPackages.joinToString("\n"))

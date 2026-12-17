@@ -75,6 +75,7 @@ import com.devcustrom.wireproxy.core.AppSettings
 import com.devcustrom.wireproxy.core.AutoRouteChecker
 import com.devcustrom.wireproxy.core.AutoRouteStore
 import com.devcustrom.wireproxy.core.ByeDpiStrategyTester
+import com.devcustrom.wireproxy.core.DpiAutoSwitcher
 import com.devcustrom.wireproxy.core.DpiStrategyStore
 import com.devcustrom.wireproxy.core.ImportBus
 import com.devcustrom.wireproxy.core.Profile
@@ -458,7 +459,7 @@ fun WireproxyApp(
     }
 
     fun toggleVpn() {
-        if (tunnel.running && tunnel.mode == "vpn") {
+        if (tunnel.running) {
             WireproxyVpnService.stop(context)
             return
         }
@@ -471,9 +472,9 @@ fun WireproxyApp(
             return
         }
         val profile = ProfileStore.active
-        if (profile == null) {
-            toast("Сначала импортируйте VPN-профиль")
-            tab = Tab.Profiles
+        val useVpn = AppSettings.vpnEnabled && profile != null
+        if (!useVpn && !AppSettings.dpiEnabled) {
+            toast("Включите VPN-профиль или обход DPI")
             return
         }
         if (!vpnPermissionGranted) {
@@ -481,16 +482,23 @@ fun WireproxyApp(
             toast("Подтвердите разрешение VPN и нажмите ещё раз")
             return
         }
-        val switching = tunnel.running && tunnel.mode == "dpi"
         runCatching {
-            WireproxyVpnService.start(context, buildVpnConfig(profile))
+            if (useVpn) {
+                WireproxyVpnService.start(context, buildVpnConfig(profile))
+            } else {
+                WireproxyVpnService.start(
+                    context,
+                    VpnConfigBuilder.buildDpiOnly(),
+                    dpiOnly = true,
+                )
+            }
         }.onSuccess {
             toast(
-                if (switching) "Переключаю на VPN: ${profile.name}…"
-                else "Подключаю ${profile.name}…",
+                if (useVpn) "Подключаю ${profile?.name}…"
+                else "Запускаю обход DPI без VPN-профиля…",
             )
         }.onFailure {
-            toast(it.message ?: "Не удалось запустить VPN")
+            toast(it.message ?: "Не удалось запустить туннель")
         }
     }
 
@@ -533,7 +541,16 @@ fun WireproxyApp(
 
     fun restartTunnelForSettings(): Boolean {
         if (!tunnel.running) return false
-        if (tunnel.mode == "dpi") {
+        if (!AppSettings.vpnEnabled && !AppSettings.dpiEnabled) {
+            WireproxyVpnService.stop(context)
+            return false
+        }
+        val profile = ProfileStore.active
+        if (AppSettings.vpnEnabled && profile != null) {
+            WireproxyVpnService.restart(context, buildVpnConfig(profile))
+            return true
+        }
+        if (AppSettings.dpiEnabled) {
             WireproxyVpnService.restart(
                 context,
                 VpnConfigBuilder.buildDpiOnly(),
@@ -541,13 +558,8 @@ fun WireproxyApp(
             )
             return true
         }
-        val profile = ProfileStore.active
-        if (profile == null) {
-            toast("Активный VPN-профиль не выбран")
-            return false
-        }
-        WireproxyVpnService.restart(context, buildVpnConfig(profile))
-        return true
+        WireproxyVpnService.stop(context)
+        return false
     }
 
     fun checkAutoRoutes() {
@@ -621,12 +633,21 @@ fun WireproxyApp(
         }
     }
 
+    fun setVpnEnabled(enabled: Boolean) {
+        AppSettings.updateVpn(enabled)
+        if (!enabled && !AppSettings.dpiEnabled && tunnel.running) {
+            WireproxyVpnService.stop(context)
+        } else if (!restartTunnelForSettings() && !tunnel.running) {
+            // Метод выключен до запуска туннеля — применится при включении.
+        }
+        toast(if (enabled) "VPN включён в цепочке" else "VPN выключен из цепочки")
+    }
+
     fun setDpi(enabled: Boolean) {
         AppSettings.updateDpi(enabled)
-        val wasDpiOnly = tunnel.running && tunnel.mode == "dpi"
-        if (!enabled && wasDpiOnly) {
+        if (!enabled && !AppSettings.vpnEnabled && tunnel.running) {
             WireproxyVpnService.stop(context)
-            toast("DPI-обход выключен")
+            toast("Обход DPI выключен")
         } else {
             val restarted = restartTunnelForSettings()
             if (restarted) {
@@ -645,56 +666,13 @@ fun WireproxyApp(
         }
     }
 
-    fun addYoutubeDpiPreset() {
-        val preset = VpnConfigBuilder.YOUTUBE_DOMAINS
-        val existing = AppSettings.directDomainList().toMutableList()
-        val known = existing.map { it.lowercase() }.toMutableSet()
-        var added = 0
-        for (domain in preset) {
-            if (known.add(domain)) {
-                existing += domain
-                added += 1
-            }
-        }
-        AppSettings.updateDirectDomains(existing.joinToString("\n"))
-        val dpiWas = AppSettings.dpiEnabled
-        if (!dpiWas) AppSettings.updateDpi(true)
-        if (telegram.running && !dpiWas) restartTelegramForDpi()
-        if (tunnel.running) {
-            if (!restartTunnelForSettings()) return
-            toast(
-                "YouTube: добавлено $added доменов, стратегия " +
-                    "${DpiStrategyStore.nameFor(AppSettings.dpiMode)}, перезапускаю туннель…",
-            )
-        } else {
-            if (!vpnPermissionGranted) {
-                onRequestVpnPermission()
-                toast("Подтвердите разрешение VPN и нажмите «YouTube через DPI» ещё раз")
-                return
-            }
-            val profile = ProfileStore.active
-            if (profile != null) {
-                runCatching {
-                    WireproxyVpnService.start(context, buildVpnConfig(profile))
-                }.onSuccess {
-                    toast("YouTube через DPI: добавлено $added доменов, запускаю VPN…")
-                }.onFailure {
-                    toast(it.message ?: "Не удалось запустить VPN")
-                }
-            } else {
-                runCatching {
-                    WireproxyVpnService.start(
-                        context,
-                        VpnConfigBuilder.buildDpiOnly(),
-                        dpiOnly = true,
-                    )
-                }.onSuccess {
-                    toast("YouTube через DPI: добавлено $added доменов, запускаю DPI-обход без VPN…")
-                }.onFailure {
-                    toast(it.message ?: "Не удалось запустить DPI-обход")
-                }
-            }
-        }
+    fun setAutoStrategy(enabled: Boolean) {
+        AppSettings.updateAutoStrategy(enabled)
+        if (enabled) DpiAutoSwitcher.ensureStarted(context)
+        toast(
+            if (enabled) "Автопереключение стратегий включено"
+            else "Автопереключение стратегий выключено",
+        )
     }
 
     fun openTelegram(link: String) {
@@ -768,6 +746,8 @@ fun WireproxyApp(
         ) {
             when (tab) {
                 Tab.Home -> HomeScreen(
+                    vpnEnabled = AppSettings.vpnEnabled,
+                    onVpnEnabled = ::setVpnEnabled,
                     dpiEnabled = AppSettings.dpiEnabled,
                     onDpi = ::setDpi,
                     vpnPermissionGranted = vpnPermissionGranted,
@@ -778,9 +758,7 @@ fun WireproxyApp(
                         scope.launch { snackbar.showSnackbar("Xray: ${XrayBridge.version()}") }
                     },
                     onToggleVpn = ::toggleVpn,
-                    onToggleDpiOnly = ::toggleDpiOnly,
                     onToggleTelegram = ::toggleTelegram,
-                    onYoutubeDpi = ::addYoutubeDpiPreset,
                     onOpenTelegram = { openTelegram(telegram.link) },
                     onCopyTelegramLink = { copyTelegramLink(telegram.link) },
                 )
@@ -818,9 +796,8 @@ fun WireproxyApp(
                     dpiEnabled = AppSettings.dpiEnabled,
                     onDpi = ::setDpi,
                     onDpiMode = ::setDpiMode,
-                    onYoutubeDpi = ::addYoutubeDpiPreset,
-                    dpiOnlyRunning = tunnel.running && tunnel.mode == "dpi",
-                    onToggleDpiOnly = ::toggleDpiOnly,
+                    autoStrategy = AppSettings.autoStrategy,
+                    onAutoStrategy = ::setAutoStrategy,
                     autoChecking = autoChecking,
                     autoDone = autoDone,
                     autoTotal = autoTotal,
@@ -833,6 +810,8 @@ fun WireproxyApp(
 
 @Composable
 private fun HomeScreen(
+    vpnEnabled: Boolean,
+    onVpnEnabled: (Boolean) -> Unit,
     dpiEnabled: Boolean,
     onDpi: (Boolean) -> Unit,
     vpnPermissionGranted: Boolean,
@@ -841,14 +820,13 @@ private fun HomeScreen(
     profileName: String?,
     onCheckXray: () -> Unit,
     onToggleVpn: () -> Unit,
-    onToggleDpiOnly: () -> Unit,
     onToggleTelegram: () -> Unit,
-    onYoutubeDpi: () -> Unit,
     onOpenTelegram: () -> Unit,
     onCopyTelegramLink: () -> Unit,
 ) {
     val vpnActive = tunnel.running && tunnel.mode != "dpi"
     val dpiOnlyActive = tunnel.running && tunnel.mode == "dpi"
+    val tunnelActive = tunnel.running
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
@@ -870,22 +848,37 @@ private fun HomeScreen(
                 Spacer(Modifier.size(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (vpnActive) "VPN включён" else "VPN выключен",
+                        if (tunnelActive) "VPN/DPI включён" else "VPN/DPI выключен",
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Text(
-                        if (vpnActive || dpiOnlyActive) tunnel.message
-                        else "Весь трафик телефона пойдёт через выбранный профиль",
+                        if (tunnelActive) tunnel.message
+                        else "Выберите способы обхода и нажмите кнопку",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
             Text(
-                profileName?.let { "Профиль: $it" } ?: "Профиль ещё не выбран",
+                profileName?.let { "VPN-профиль: $it" }
+                    ?: "VPN-профиль не выбран — доступен только DPI-обход",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("VPN", fontWeight = FontWeight.Medium)
+                    Text(
+                        "Использовать VPN-профиль в цепочке direct → DPI → VPN",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = vpnEnabled, onCheckedChange = onVpnEnabled)
+            }
             if (!tunnel.running && !vpnPermissionGranted) {
                 Text(
                     "Android попросит разрешение VPN при первом включении",
@@ -903,7 +896,7 @@ private fun HomeScreen(
                 Icon(Icons.Default.PowerSettingsNew, contentDescription = null)
                 Spacer(Modifier.size(10.dp))
                 Text(
-                    if (vpnActive) "Отключить VPN" else "Подключить VPN",
+                    if (tunnelActive) "Выключить VPN/DPI" else "Включить VPN/DPI",
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
@@ -923,12 +916,14 @@ private fun HomeScreen(
                     val directCount = AppSettings.directDomainList().size
                     Text(
                         when {
-                            dpiOnlyActive -> "DPI-обход без VPN: YouTube и домены из списка через ByeDPI"
+                            dpiOnlyActive && vpnEnabled && profileName == null ->
+                                "DPI работает без VPN-профиля"
+                            dpiOnlyActive -> "Туннель работает в режиме DPI без VPN"
                             !dpiEnabled -> "Выключен"
                             directCount > 0 ->
-                                "VPN: TLS-фрагмент для $directCount доменов напрямую · Telegram: ByeDPI"
+                                "Включён · доменов в списке: $directCount"
                             else ->
-                                "VPN: добавьте «Домены напрямую» · Telegram: ByeDPI"
+                                "Включён · стратегия подбирается автоматически"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -941,26 +936,9 @@ private fun HomeScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Button(
-                onClick = onYoutubeDpi,
-                modifier = Modifier.fillMaxWidth(),
-                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
-            ) {
-                Text("YouTube через DPI")
-            }
-            Button(
-                onClick = onToggleDpiOnly,
-                modifier = Modifier.fillMaxWidth(),
-                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
-            ) {
-                Text(
-                    if (dpiOnlyActive) "Выключить DPI без VPN"
-                    else "Включить DPI без VPN",
-                )
-            }
             Text(
-                "DPI без VPN работает без профиля: YouTube и домены из списка идут через ByeDPI, " +
-                    "остальное напрямую, QUIC блокируется.",
+                "DPI работает и без VPN-профиля: проблемные домены идут через ByeDPI, " +
+                    "остальное напрямую, QUIC блокируется. Если VPN недоступен, шаг VPN пропускается.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1554,9 +1532,8 @@ private fun SettingsScreen(
     dpiEnabled: Boolean,
     onDpi: (Boolean) -> Unit,
     onDpiMode: (String) -> Unit,
-    onYoutubeDpi: () -> Unit,
-    dpiOnlyRunning: Boolean,
-    onToggleDpiOnly: () -> Unit,
+    autoStrategy: Boolean,
+    onAutoStrategy: (Boolean) -> Unit,
     autoChecking: Boolean,
     autoDone: Int,
     autoTotal: Int,
@@ -1613,7 +1590,7 @@ private fun SettingsScreen(
                     onDpiMode(best)
                     toast("Выбрана стратегия: ${DpiStrategyStore.nameFor(best)}")
                 } else {
-                    toast("Ни одна стратегия не ответила на YouTube")
+                    toast("Ни одна стратегия не прошла проверку")
                 }
             } catch (error: Throwable) {
                 toast(error.message ?: "Не удалось подобрать стратегию")
@@ -1727,6 +1704,24 @@ private fun SettingsScreen(
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Автопереключение стратегий", fontWeight = FontWeight.Medium)
+                    Text(
+                        "Каждые 30 сек проверять текущую стратегию и при отказе " +
+                            "переключаться на рабочую без перезапуска туннеля",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = autoStrategy,
+                    onCheckedChange = onAutoStrategy,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Button(
@@ -1755,81 +1750,6 @@ private fun SettingsScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            strategies.forEach { strategy ->
-                val selected = AppSettings.dpiMode == strategy.id
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = !strategyTesting && !strategyRefreshing) {
-                            onDpiMode(strategy.id)
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(
-                        selected = selected,
-                        onClick = {
-                            if (!strategyTesting && !strategyRefreshing) onDpiMode(strategy.id)
-                        },
-                        enabled = !strategyTesting && !strategyRefreshing,
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            strategy.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            strategy.args,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    val latency = strategy.latencyMs
-                    val failed = strategy.available == false
-                    val badgeColor = when {
-                        latency != null -> MaterialTheme.colorScheme.primary
-                        failed -> MaterialTheme.colorScheme.error
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                    val badgeBg = when {
-                        latency != null -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                        failed -> MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
-                        else -> MaterialTheme.colorScheme.surfaceVariant
-                    }
-                    Text(
-                        when {
-                            latency != null -> "$latency мс"
-                            failed -> "не работает"
-                            else -> "—"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = badgeColor,
-                        modifier = Modifier
-                            .background(badgeBg, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-            }
-            Button(
-                onClick = onToggleDpiOnly,
-                modifier = Modifier.fillMaxWidth(),
-                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
-            ) {
-                Text(
-                    if (dpiOnlyRunning) "Выключить DPI без VPN"
-                    else "Включить DPI без VPN",
-                )
-            }
-            Text(
-                "DPI без VPN не требует VPN-профиля: YouTube и домены из списка идут через ByeDPI, " +
-                    "остальное напрямую, QUIC блокируется.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             Text("Домены напрямую", fontWeight = FontWeight.Medium)
             OutlinedTextField(
                 value = AppSettings.directDomains,
@@ -1851,7 +1771,7 @@ private fun SettingsScreen(
                 value = AutoRouteStore.domainsText,
                 onValueChange = { AutoRouteStore.updateDomains(it) },
                 modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("chatgpt.com\nyoutube.com") },
+                placeholder = { Text("example.com\nanother.org") },
                 minLines = 3,
                 maxLines = 6,
             )
@@ -1859,7 +1779,8 @@ private fun SettingsScreen(
                 "Для каждого домена приложение проверяет прямой путь (через ByeDPI, если " +
                     "включён обход DPI) и через активный VPN-профиль. Выбирается самый быстрый " +
                     "рабочий путь; если оба недоступны, остаётся прошлый маршрут (по умолчанию VPN). " +
-                    "Изменения применяются после проверки или перезапуска VPN.",
+                    "Без VPN-профиля проблемные домены идут через DPI. Изменения применяются " +
+                    "после проверки или перезапуска туннеля.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1922,13 +1843,6 @@ private fun SettingsScreen(
                         Icon(Icons.Default.Delete, contentDescription = "Убрать домен")
                     }
                 }
-            }
-            Button(
-                onClick = onYoutubeDpi,
-                modifier = Modifier.fillMaxWidth(),
-                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(),
-            ) {
-                Text("YouTube через DPI")
             }
             Button(
                 onClick = { showApps = true },

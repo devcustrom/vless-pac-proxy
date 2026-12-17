@@ -18,7 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
@@ -314,23 +316,31 @@ data class StrategyProbeResult(
 )
 
 /**
- * Starts each candidate ciadpi process on its own loopback port, requests
- * YouTube through it and records the fastest working strategy.
+ * Starts each candidate ciadpi process on its own loopback port, probes
+ * configured problem domains (or a generic fallback) through it and records
+ * the fastest working strategy.
  */
 object ByeDpiStrategyTester {
-    private val TEST_URLS = listOf(
-        "https://www.youtube.com/",
-        "https://redirector.googlevideo.com/",
-    )
+    private fun testUrls(): List<String> {
+        val configured = (AppSettings.directDomainList() + AutoRouteStore.domains())
+            .mapNotNull { AutoRouteLogic.normalizeDomain(it) }
+            .distinct()
+            .take(4)
+            .map { "https://$it/" }
+        return configured.ifEmpty {
+            listOf("https://example.com/", "https://www.cloudflare.com/generate_204")
+        }
+    }
     private const val MAX_PARALLEL = 3
+    private val testMutex = Mutex()
 
     suspend fun testAll(
         context: Context,
         onProgress: (done: Int, total: Int, currentId: String) -> Unit = { _, _, _ -> },
-    ): String? {
+    ): String? = testMutex.withLock {
         DpiStrategyStore.init(context)
         val strategies = DpiStrategyStore.items.toList()
-        if (strategies.isEmpty()) return null
+        if (strategies.isEmpty()) return@withLock null
         val semaphore = Semaphore(MAX_PARALLEL)
         val results = ConcurrentHashMap<String, StrategyProbeResult>()
         var done = 0
@@ -356,10 +366,34 @@ object ByeDpiStrategyTester {
                 }.awaitAll()
             }
         }
-        return results.entries
+        return@withLock results.entries
             .filter { it.value.latencyMs != null }
             .minByOrNull { it.value.latencyMs ?: Long.MAX_VALUE }
             ?.key
+    }
+
+    /**
+     * Probes the currently running ciadpi through its real loopback SOCKS
+     * port, so auto-switching checks the exact process serving device traffic.
+     */
+    suspend fun probeActive(
+        context: Context,
+        strategyId: String,
+    ): StrategyProbeResult {
+        DpiStrategyStore.init(context)
+        if (!ByeDpi.running) {
+            val result = StrategyProbeResult(null, "ByeDPI не запущен")
+            withContext(Dispatchers.Main) {
+                DpiStrategyStore.recordResult(strategyId, null, result.error)
+            }
+            return result
+        }
+        val port = ByeDpi.activePort
+        val result = withContext(Dispatchers.IO) { probeThroughSocks(port) }
+        withContext(Dispatchers.Main) {
+            DpiStrategyStore.recordResult(strategyId, result.latencyMs, result.error)
+        }
+        return result
     }
 
     private fun testOne(
@@ -392,23 +426,38 @@ object ByeDpiStrategyTester {
             if (!waitReady(process, port, 2500)) {
                 return StrategyProbeResult(null, "ciadpi не открыл порт")
             }
-            val started = System.nanoTime()
-            val client = OkHttpClient.Builder()
-                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
-                .dns(object : Dns {
-                    override fun lookup(hostname: String): List<InetAddress> {
-                        val resolved = InetAddress.getAllByName(hostname)
-                        return resolved.filterIsInstance<Inet4Address>().ifEmpty { resolved.toList() }
-                    }
-                })
-                .connectTimeout(3, TimeUnit.SECONDS)
-                .readTimeout(4, TimeUnit.SECONDS)
-                .callTimeout(5, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .retryOnConnectionFailure(false)
-                .build()
-            for (url in TEST_URLS) {
+            return probeThroughSocks(port)
+        } catch (error: Throwable) {
+            StrategyProbeResult(null, error.message ?: error.javaClass.simpleName)
+        } finally {
+            process?.let { proc ->
+                runCatching { proc.destroy() }
+                runCatching {
+                    if (!proc.waitFor(1500, TimeUnit.MILLISECONDS)) proc.destroyForcibly()
+                }
+            }
+        }
+    }
+
+    private fun probeThroughSocks(port: Int): StrategyProbeResult {
+        val started = System.nanoTime()
+        val client = OkHttpClient.Builder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    val resolved = InetAddress.getAllByName(hostname)
+                    return resolved.filterIsInstance<Inet4Address>().ifEmpty { resolved.toList() }
+                }
+            })
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(false)
+            .build()
+        return try {
+            for (url in testUrls()) {
                 val request = Request.Builder()
                     .url(url)
                     .header("User-Agent", "wireproxy-strategy-probe/1")
@@ -425,13 +474,6 @@ object ByeDpiStrategyTester {
             StrategyProbeResult(ms, null)
         } catch (error: Throwable) {
             StrategyProbeResult(null, error.message ?: error.javaClass.simpleName)
-        } finally {
-            process?.let { proc ->
-                runCatching { proc.destroy() }
-                runCatching {
-                    if (!proc.waitFor(1500, TimeUnit.MILLISECONDS)) proc.destroyForcibly()
-                }
-            }
         }
     }
 

@@ -6,7 +6,7 @@
 //! и переживают перезапуск. Старый `auto-routes.json` импортируется один раз.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,13 @@ const ROUTES_FILE: &str = "auto-routes.json";
 pub struct ProbeResult {
     pub code: String,
     pub ms: u64,
+    /// Контентная проба: код может быть 200, но контент — заглушка/ошибка.
+    #[serde(default = "default_true")]
+    pub content_ok: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl ProbeResult {
@@ -34,12 +41,21 @@ impl ProbeResult {
         Self {
             code: code.into(),
             ms,
+            content_ok: true,
         }
     }
 
-    /// 000/403/451 и 5xx не считаем рабочим маршрутом.
+    fn broken(code: impl Into<String>, ms: u64) -> Self {
+        Self {
+            code: code.into(),
+            ms,
+            content_ok: false,
+        }
+    }
+
+    /// 000/403/451, 5xx и провал контентной пробы не считаем рабочим путём.
     pub fn usable(&self) -> bool {
-        if self.code == "000" {
+        if !self.content_ok || self.code == "000" {
             return false;
         }
         match self.code.parse::<u16>() {
@@ -55,6 +71,7 @@ pub struct ProbeSet {
     pub wireguard: Option<ProbeResult>,
     pub vless: Option<ProbeResult>,
     pub zapret_running: bool,
+    pub dpi: Option<ProbeResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,70 +220,82 @@ fn matches_suffix(items: &[String], domain: &str) -> bool {
     }
 }
 
-/// Проверяет домен всеми доступными путями.
+/// Проверяет домен всеми доступными путями (контентная проба).
 pub async fn probe(st: &Arc<AppState>, domain: &str) -> Result<ProbeSet> {
     let domain = crate::lists::validate_hostname(domain).context("некорректный домен")?;
-    let url = format!("https://{domain}/");
-    let settings = st.settings_snapshot();
-    let zapret_running = crate::zapret::supported() && crate::zapret::service_running_cached(st);
-    if let Err(e) = crate::net::dns_guard::check_host(&domain).await {
+    let state = st
+        .store
+        .domain_state(&domain)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::store::DomainState {
+            domain: domain.clone(),
+            ..Default::default()
+        });
+    let url = crate::probe_util::parse_probe_url(state.probe_url.as_deref(), &domain)?;
+    if let Err(e) = crate::probe_util::validate_probe_url(&url).await {
         wlog!("авто-маршрут {domain}: проверка пропущена — {e:#}");
         return Ok(ProbeSet {
-            direct: ProbeResult::new("000", 0),
+            direct: ProbeResult::broken("000", 0),
             ..ProbeSet::default()
         });
     }
+    Ok(probe_with_state(st, &domain, &url, &state).await)
+}
 
-    let direct_fut = async { measure(None, &url).await };
+async fn probe_with_state(
+    st: &Arc<AppState>,
+    domain: &str,
+    url: &url::Url,
+    state: &crate::store::DomainState,
+) -> ProbeSet {
+    let settings = st.settings_snapshot();
+    let expect = state.probe_expect.as_deref();
+    let router_active = crate::router::is_active();
+    let direct_fut = async {
+        let outcome = crate::probe_util::fetch_probe(url, expect, None).await;
+        if outcome.ok {
+            ProbeResult::new(outcome.code, outcome.ms)
+        } else {
+            ProbeResult::broken(outcome.code, outcome.ms)
+        }
+    };
     let wg_fut = async {
         if settings.wireguard_enabled && st.wg.is_running() {
-            Some(measure(Some(crate::vless::WIREPROXY_HTTP_PORT), &url).await)
+            Some(measure_content(Some(crate::vless::WIREPROXY_HTTP_PORT), url, expect).await)
         } else {
             None
         }
     };
     let vless_fut = async {
-        if settings.xray_enabled && st.xr.is_running() {
-            Some(measure(Some(crate::vless::XRAY_HTTP_PORT), &url).await)
+        if !router_active && settings.xray_enabled && st.xr.is_running() {
+            Some(measure_content(Some(crate::vless::XRAY_HTTP_PORT), url, expect).await)
         } else {
             None
         }
     };
-
     let (direct, wireguard, vless) = tokio::join!(direct_fut, wg_fut, vless_fut);
-    Ok(ProbeSet {
+    let _ = domain;
+    ProbeSet {
         direct,
         wireguard,
         vless,
-        zapret_running,
-    })
+        zapret_running: false,
+        dpi: None,
+    }
 }
 
-/// Один замер без переиспользования idle-соединений.
-async fn measure(proxy_port: Option<u16>, url: &str) -> ProbeResult {
-    let mut builder = reqwest::Client::builder()
-        .timeout(PROBE_TIMEOUT)
-        .user_agent("wireproxy-control/route-probe")
-        .pool_max_idle_per_host(0)
-        .redirect(reqwest::redirect::Policy::limited(5));
-    if let Some(port) = proxy_port {
-        if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
-            builder = builder.proxy(proxy);
-        }
+async fn measure_content(
+    proxy_port: Option<u16>,
+    url: &url::Url,
+    expect: Option<&str>,
+) -> ProbeResult {
+    let proxy = proxy_port.map(|port| format!("http://127.0.0.1:{port}"));
+    let outcome = crate::probe_util::fetch_probe(url, expect, proxy.as_deref()).await;
+    if outcome.ok {
+        ProbeResult::new(outcome.code, outcome.ms)
     } else {
-        builder = builder.no_proxy();
-    }
-    let client = match builder.build() {
-        Ok(client) => client,
-        Err(_) => return ProbeResult::new("000", 0),
-    };
-    let started = Instant::now();
-    match client.get(url).send().await {
-        Ok(response) => ProbeResult::new(
-            response.status().as_u16().to_string(),
-            started.elapsed().as_millis() as u64,
-        ),
-        Err(_) => ProbeResult::new("000", started.elapsed().as_millis() as u64),
+        ProbeResult::broken(outcome.code, outcome.ms)
     }
 }
 
@@ -378,6 +407,203 @@ pub fn store_decision(
     Some(decision)
 }
 
+#[derive(Debug, Clone)]
+pub struct DomainRouteOutcome {
+    pub state: crate::store::DomainState,
+    pub probes: ProbeSet,
+    pub resolved: Option<crate::route_plan::ResolvedRoute>,
+    pub decision: Option<RouteDecision>,
+}
+
+/// Полная проверка домена по единой модели: контентная проба direct →
+/// пометка «Напрямую не открывается» → автоподбор DPI-стратегии → VPN.
+pub async fn check_domain_route(
+    st: &Arc<AppState>,
+    domain: &str,
+) -> Result<DomainRouteOutcome> {
+    use crate::route_plan::{resolve_route, MethodAvailability, RouteMethod};
+    let domain = crate::lists::validate_hostname(domain).context("некорректный домен")?;
+    let now = chrono::Utc::now().timestamp();
+    let mut state = st
+        .store
+        .domain_state(&domain)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::store::DomainState {
+            domain: domain.clone(),
+            ..Default::default()
+        });
+
+    let mut probes = ProbeSet {
+        direct: ProbeResult::broken("000", 0),
+        ..ProbeSet::default()
+    };
+    let mut url_for_dpi: Option<url::Url> = None;
+    let mut probe_error: Option<String> = None;
+    match crate::probe_util::parse_probe_url(state.probe_url.as_deref(), &domain) {
+        Ok(url) => match crate::probe_util::validate_probe_url(&url).await {
+            Ok(()) => {
+                probes = probe_with_state(st, &domain, &url, &state).await;
+                url_for_dpi = Some(url);
+            }
+            Err(error) => probe_error = Some(format!("{error:#}")),
+        },
+        Err(error) => probe_error = Some(format!("{error:#}")),
+    }
+    let direct_ok = probes.direct.usable();
+    if !state.direct_manual {
+        state.direct_broken = !direct_ok;
+    }
+    state.last_checked = now;
+    if direct_ok {
+        state.last_error = None;
+    } else if let Some(error) = probe_error {
+        state.last_error = Some(error);
+    }
+
+    let router_active = crate::router::is_active();
+    let router_file = crate::router::context().map(|ctx| ctx.file_snapshot());
+    let dpi_enabled = router_file
+        .as_ref()
+        .map(|file| file.settings.dpi_enabled)
+        .unwrap_or(false);
+    if state.direct_broken && router_active && dpi_enabled {
+        if let Some(url) = url_for_dpi.as_ref() {
+            let outcome = crate::router::probe::probe_domain(
+                &st.dir,
+                url,
+                state.probe_expect.as_deref(),
+                state.dpi_strategy.as_deref(),
+            )
+            .await;
+            state.dpi_ok = Some(outcome.ok);
+            if let Some(strategy) = outcome.strategy {
+                state.dpi_strategy = Some(strategy);
+            }
+            if outcome.ok {
+                probes.dpi = Some(ProbeResult::new("200", 0));
+            } else {
+                probes.dpi = Some(ProbeResult::broken("000", 0));
+                if let Some(error) = outcome.error {
+                    state.last_error = Some(error);
+                }
+            }
+        }
+    }
+
+    let sets = st.domain_sets_snapshot();
+    let mut states = st.store.domain_states().unwrap_or_default();
+    states.insert(domain.clone(), state.clone());
+    let vpn_available = if router_active {
+        let vpn_enabled = router_file
+            .as_ref()
+            .map(|file| file.settings.vpn_enabled())
+            .unwrap_or(false);
+        let has_config = st.store.active_xray_profile().ok().flatten().is_some()
+            || crate::engines::wireproxy::is_configured(&st.dir);
+        vpn_enabled && has_config
+    } else {
+        let settings = st.settings_snapshot();
+        (settings.xray_enabled && st.xr.is_running())
+            || (settings.wireguard_enabled && st.wg.is_running())
+    };
+    let dpi_available = router_active && dpi_enabled;
+    let resolved = resolve_route(
+        &domain,
+        &sets,
+        &states,
+        MethodAvailability {
+            vpn: vpn_available,
+            dpi: dpi_available,
+        },
+    );
+    state.last_route = Some(resolved.method.as_str().to_string());
+    if let Err(error) = st.store.save_domain_state(&state) {
+        wlog!("маршрут {domain}: сохранение состояния — {error:#}");
+    }
+    if router_active {
+        crate::router::notify_apply();
+    }
+
+    let decision = if router_active {
+        match resolved.method {
+            RouteMethod::Direct => Some(build_decision(
+                AutoChannel::Direct,
+                &probes,
+                now,
+                true,
+            )),
+            RouteMethod::Dpi => None,
+            RouteMethod::Vpn => {
+                let channel = probes
+                    .wireguard
+                    .as_ref()
+                    .filter(|p| p.usable())
+                    .map(|p| (AutoChannel::Wireguard, p.ms))
+                    .into_iter()
+                    .chain(
+                        probes
+                            .vless
+                            .as_ref()
+                            .filter(|p| p.usable())
+                            .map(|p| (AutoChannel::Vless, p.ms)),
+                    )
+                    .min_by_key(|(_, ms)| *ms)
+                    .map(|(channel, _)| channel)
+                    .unwrap_or(AutoChannel::Vless);
+                Some(build_decision(channel, &probes, now, true))
+            }
+        }
+    } else {
+        let previous = decision_for(st, &domain);
+        choose(previous.as_ref(), &probes)
+    };
+    let tracked = tracked_domains(st).iter().any(|item| item == &domain);
+    if tracked {
+        if let Some(decision) = decision.as_ref() {
+            save_resolved_decision(st, &domain, decision);
+        }
+    }
+    Ok(DomainRouteOutcome {
+        state,
+        probes,
+        resolved: Some(resolved),
+        decision,
+    })
+}
+
+pub fn tracked_domains(st: &Arc<AppState>) -> Vec<String> {
+    let sets = st.domain_sets_snapshot();
+    let mut out: Vec<String> = Vec::new();
+    for domain in sets
+        .extra
+        .into_iter()
+        .chain(sets.dpi)
+        .chain(sets.vpn_only)
+        .chain(st.store.domain_states().unwrap_or_default().into_keys())
+    {
+        let value = domain.trim().to_ascii_lowercase();
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn save_resolved_decision(
+    st: &Arc<AppState>,
+    domain: &str,
+    decision: &RouteDecision,
+) -> Option<RouteDecision> {
+    if let Ok(mut routes) = st.auto_routes.lock() {
+        routes.routes.insert(domain.to_string(), decision.clone());
+    }
+    if let Err(e) = st.store.save_auto_route(domain, decision) {
+        wlog!("авто-маршрут: сохранение {domain} в БД — {e:#}");
+    }
+    Some(decision.clone())
+}
+
 struct CheckingGuard {
     state: Arc<AppState>,
     domain: String,
@@ -391,7 +617,7 @@ impl Drop for CheckingGuard {
     }
 }
 
-/// Проверяет домен и обновляет сохранённое решение.
+/// Проверяет домен и обновляет сохранённое состояние/решение.
 pub async fn check_and_store(st: &Arc<AppState>, domain: &str) -> Option<RouteDecision> {
     let domain = crate::lists::validate_hostname(domain)?;
     {
@@ -404,8 +630,17 @@ pub async fn check_and_store(st: &Arc<AppState>, domain: &str) -> Option<RouteDe
         state: st.clone(),
         domain: domain.clone(),
     };
-    match probe(st, &domain).await {
-        Ok(probes) => store_decision(st, &domain, &probes),
+    match check_domain_route(st, &domain).await {
+        Ok(outcome) => {
+            if let Some(decision) = outcome.decision.clone() {
+                if tracked_domains(st).iter().any(|item| item == &domain) {
+                    return save_resolved_decision(st, &domain, &decision);
+                }
+                Some(decision)
+            } else {
+                None
+            }
+        }
         Err(e) => {
             wlog!("авто-маршрут {domain}: {e:#}");
             None
@@ -437,7 +672,7 @@ pub fn spawn_check_all(st: Arc<AppState>) {
 
 async fn check_all(st: &Arc<AppState>) {
     let direct = direct_domains(st);
-    for domain in auto_domains(st) {
+    for domain in tracked_domains(st) {
         if matches_suffix(&direct, &domain) || st.pinned_profile_for(&domain).is_some() {
             continue;
         }
@@ -448,14 +683,16 @@ async fn check_all(st: &Arc<AppState>) {
 async fn run_cycle(st: &Arc<AppState>) {
     let now = chrono::Utc::now().timestamp();
     let direct = direct_domains(st);
-    let mut pending: Vec<(String, i64)> = auto_domains(st)
+    let states = st.store.domain_states().unwrap_or_default();
+    let mut pending: Vec<(String, i64)> = tracked_domains(st)
         .into_iter()
         .filter(|domain| {
             !matches_suffix(&direct, domain) && st.pinned_profile_for(domain).is_none()
         })
         .map(|domain| {
-            let checked = decision_for(st, &domain)
-                .map(|decision| decision.checked_at)
+            let checked = states
+                .get(&domain)
+                .map(|state| state.last_checked)
                 .unwrap_or(0);
             (domain, checked)
         })
@@ -531,7 +768,6 @@ pub fn migrate_lists(st: &Arc<AppState>) {
         *cached = sets.clone();
     }
     prune_decisions(st);
-    crate::zapret::sync_domains(st, &sets.extra);
     wlog!("миграция списков: старые списки объединены в авто-список");
 }
 
@@ -564,7 +800,6 @@ pub fn reconcile_lists(st: &Arc<AppState>) {
         }
     };
     prune_decisions(st);
-    crate::zapret::sync_domains(st, &sets.extra);
     wlog!("маршруты: списки и закрепления приведены в порядок");
 }
 
@@ -582,6 +817,7 @@ mod tests {
             wireguard: wg,
             vless,
             zapret_running: false,
+            dpi: None,
         }
     }
 
@@ -678,6 +914,7 @@ mod tests {
                 extra: list(&["example.com"]),
                 direct: list(&["lan.test"]),
                 vpn_only: Vec::new(),
+                dpi: Vec::new(),
             })
             .unwrap();
         let sets = merge_forced_lists(&store, &base).unwrap().unwrap();

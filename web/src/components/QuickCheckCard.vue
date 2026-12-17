@@ -7,7 +7,6 @@ import Card from '@/components/ui/Card.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
-import StrategyDialog from '@/components/StrategyDialog.vue'
 import { isValidHostname, normalizeDomainInput } from '@/lib/validators'
 
 const props = defineProps({ s: { type: Object, required: true } })
@@ -16,7 +15,6 @@ const domain = ref('')
 const result = ref(null)
 const busy = ref(false)
 const adding = ref(false)
-const strategyFor = ref('')
 const blocked = (code) => !code || ['000', '403', '451'].includes(code)
 const directBlocked = computed(() => !!result.value && blocked(result.value.direct))
 const vpnHelps = computed(() => !!result.value && !blocked(result.value.vpn))
@@ -28,14 +26,6 @@ const inAuto = computed(() => {
 const canAddAuto = computed(
   () => directBlocked.value && vpnHelps.value && !inAuto.value,
 )
-const canGenerate = computed(
-  () =>
-    !!props.s.plugins?.zapret &&
-    !!props.s.zapret?.supported &&
-    !!props.s.zapret?.bundleInstalled &&
-    !!props.s.zapret?.blockcheck,
-)
-
 function codeVariant(code) {
   return code && code !== '000' && code !== '403' && code !== '451' ? 'success' : 'destructive'
 }
@@ -105,7 +95,7 @@ async function check() {
 </script>
 
 <template>
-  <Card title="Проверить домен" description="Быстрая проверка напрямую, через WireGuard/VLESS и Zapret.">
+  <Card title="Проверить домен" description="Быстрая контентная проба напрямую и через WireGuard/VLESS.">
     <template #icon>
       <Search class="h-4 w-4 text-primary" />
     </template>
@@ -132,9 +122,6 @@ async function check() {
         >
           {{ part.label }} {{ codeText(part.code) }}
         </Badge>
-        <Badge :variant="result.zapretRunning ? codeVariant(result.zapret) : 'secondary'">
-          Zapret {{ result.zapretRunning ? codeText(result.zapret) : 'выкл' }}
-        </Badge>
         <Badge v-if="result.bestRoute" variant="secondary">
           лучший: {{ bestRouteLabel(result) }}
         </Badge>
@@ -158,23 +145,7 @@ async function check() {
           Добавить в авто
         </Button>
         <Badge v-else-if="directBlocked && inAuto" variant="secondary">уже в авто</Badge>
-        <Button
-          v-if="canGenerate && directBlocked"
-          size="sm"
-          variant="outline"
-          @click="strategyFor = result.domain"
-        >
-          <Wand2 class="h-3.5 w-3.5" />
-          Подобрать стратегии Zapret
-        </Button>
       </div>
     </div>
-
-    <StrategyDialog
-      :open="!!strategyFor"
-      :domain="strategyFor"
-      :s="s"
-      @close="strategyFor = ''"
-    />
   </Card>
 </template>

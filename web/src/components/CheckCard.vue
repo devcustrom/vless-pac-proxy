@@ -6,7 +6,6 @@ import Card from '@/components/ui/Card.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
-import StrategyDialog from '@/components/StrategyDialog.vue'
 import { isValidHostname, normalizeDomainInput } from '@/lib/validators'
 
 const props = defineProps({ s: { type: Object, required: true } })
@@ -15,15 +14,6 @@ const domain = ref('')
 const result = ref(null)
 const busy = ref(false)
 const adding = ref('')
-const strategyFor = ref('')
-const z = computed(() => props.s.zapret || {})
-const canGenerate = computed(
-  () =>
-    !!props.s.plugins?.zapret &&
-    !!z.value.supported &&
-    !!z.value.bundleInstalled &&
-    !!z.value.blockcheck,
-)
 
 const VERDICTS = {
   'vpn-helps': ['success', 'через VPN открывается — добавляйте'],
@@ -44,18 +34,6 @@ function codeVariant(code) {
 
 function codeText(code) {
   return code === '000' ? 'нет ответа' : code
-}
-
-function zapretText(item) {
-  if (!item?.zapretSupported) return 'нет'
-  if (!item?.zapretRunning) return 'выключен'
-  return codeText(item.zapret)
-}
-
-function zapretVariant(item) {
-  if (!item?.zapretSupported) return 'outline'
-  if (!item?.zapretRunning) return 'secondary'
-  return codeVariant(item.zapret)
 }
 
 function onPaste(event) {
@@ -99,7 +77,7 @@ async function addToVpn(value) {
 </script>
 
 <template>
-  <Card title="Проверка сайта" description="Сравним напрямую, через VPN и Zapret, добавим в список одной кнопкой.">
+  <Card title="Проверка сайта" description="Контентная проба напрямую и через VPN: автоматически определим, нужен ли обход.">
     <template #icon>
       <Search class="h-4 w-4 text-primary" />
     </template>
@@ -125,12 +103,7 @@ async function addToVpn(value) {
           <Badge :variant="codeVariant(result.direct)">{{ codeText(result.direct) }}</Badge>
           <span>Через VPN:</span>
           <Badge :variant="codeVariant(result.vpn)">{{ codeText(result.vpn) }}</Badge>
-          <span>Через Zapret:</span>
-          <Badge :variant="zapretVariant(result)">{{ zapretText(result) }}</Badge>
         </div>
-        <p v-if="result.zapretRunning" class="text-xs text-muted-foreground">
-          Zapret работает прозрачно: прямой запрос уже проходит через него.
-        </p>
         <div class="flex flex-wrap items-center gap-2">
           <Badge :variant="verdict(result.verdict)[0]">{{ verdict(result.verdict)[1] }}</Badge>
           <Button
@@ -142,15 +115,6 @@ async function addToVpn(value) {
           >
             <Plus class="h-3.5 w-3.5" />
             Добавить в VPN-список
-          </Button>
-          <Button
-            v-if="canGenerate && ['000', '403', '451'].includes(result.direct)"
-            size="sm"
-            variant="outline"
-            @click="strategyFor = result.domain"
-          >
-            <Wand2 class="h-3.5 w-3.5" />
-            Подобрать стратегии Zapret
           </Button>
         </div>
       </div>
@@ -166,7 +130,6 @@ async function addToVpn(value) {
             <span class="min-w-0 flex-1 truncate">{{ item.domain }}</span>
             <Badge :variant="codeVariant(item.direct)">{{ codeText(item.direct) }}</Badge>
             <Badge :variant="codeVariant(item.vpn)">{{ codeText(item.vpn) }}</Badge>
-            <Badge :variant="zapretVariant(item)">{{ zapretText(item) }}</Badge>
             <Button
               v-if="['vpn-helps', 'challenge'].includes(item.verdict) && !(s.extra || []).includes(item.domain)"
               size="sm"
@@ -181,12 +144,5 @@ async function addToVpn(value) {
         </ul>
       </div>
     </div>
-
-    <StrategyDialog
-      :open="!!strategyFor"
-      :domain="strategyFor"
-      :s="s"
-      @close="strategyFor = ''"
-    />
   </Card>
 </template>

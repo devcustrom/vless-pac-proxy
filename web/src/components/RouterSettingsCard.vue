@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { Copy, Globe, Network, RefreshCw, Save, Terminal } from 'lucide-vue-next'
+import { Network, RefreshCw, Save, Terminal } from 'lucide-vue-next'
 import { notify, post } from '@/lib/store'
 import Card from '@/components/ui/Card.vue'
 import Button from '@/components/ui/Button.vue'
@@ -13,7 +13,7 @@ const busy = ref('')
 const dirty = ref(false)
 const logs = ref('')
 const logsOpen = ref(false)
-const form = ref({ lanIf: 'br-lan', lanIp: '192.168.2.1', localIp: '', webProxyUser: 'tg' })
+const form = ref({ lanIf: 'br-lan', lanIp: '192.168.2.1', localIp: '' })
 
 function fill() {
   if (!r.value) return
@@ -21,13 +21,12 @@ function fill() {
     lanIf: settings.value.lanIf || '',
     lanIp: settings.value.lanIp || '',
     localIp: settings.value.localIp || '',
-    webProxyUser: r.value.webProxy?.user || '',
   }
   dirty.value = false
 }
 
 watch(
-  () => [settings.value.lanIf, settings.value.lanIp, settings.value.localIp, r.value?.webProxy?.user],
+  () => [settings.value.lanIf, settings.value.lanIp, settings.value.localIp],
   () => {
     if (!dirty.value) fill()
   },
@@ -46,22 +45,12 @@ async function save() {
       lanIf: form.value.lanIf,
       lanIp: form.value.lanIp,
       localIp: form.value.localIp,
-      webProxyUser: form.value.webProxyUser,
     })
     notify('Сетевые настройки роутера сохранены')
   } catch {
     dirty.value = true
   } finally {
     busy.value = ''
-  }
-}
-
-async function copy(value, label) {
-  try {
-    await navigator.clipboard.writeText(value)
-    notify(`${label} скопирован`)
-  } catch {
-    notify('Не удалось скопировать', 'error')
   }
 }
 
@@ -103,46 +92,6 @@ async function toggleLogs() {
             Сохранить
           </Button>
           <span v-if="dirty" class="text-xs text-muted-foreground">Есть несохранённые изменения</span>
-        </div>
-      </div>
-    </Card>
-
-    <Card title="Web-прокси и Telegram Web" description="Доступ из локальной сети">
-      <template #icon><Globe class="h-4 w-4 text-primary" /></template>
-      <div class="space-y-3 text-sm">
-        <div class="rounded-md border bg-muted/20 p-3">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="font-medium">HTTP/HTTPS прокси</div>
-            <Button
-              size="sm"
-              variant="outline"
-              @click="copy(`${r.webProxy.user}:${r.webProxy.password}@${r.webProxy.host}:${r.webProxy.port}`, 'Адрес прокси')"
-            >
-              <Copy class="h-3.5 w-3.5" />
-              Скопировать
-            </Button>
-          </div>
-          <div class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-            <span class="text-muted-foreground">Адрес</span>
-            <span>{{ r.webProxy.host }}:{{ r.webProxy.port }}</span>
-            <span class="text-muted-foreground">Логин</span>
-            <span>{{ r.webProxy.user }}</span>
-            <span class="text-muted-foreground">Пароль</span>
-            <span class="break-all font-mono">{{ r.webProxy.password }}</span>
-          </div>
-          <div class="mt-3 max-w-xs space-y-1.5">
-            <label class="text-xs font-medium text-muted-foreground">Логин web-proxy</label>
-            <Input v-model="form.webProxyUser" class="h-8" @input="markDirty" />
-          </div>
-        </div>
-        <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2">
-          <div class="min-w-0">
-            <div class="text-xs text-muted-foreground">Telegram Web (локальное зеркало)</div>
-            <span class="block truncate">{{ r.webProxyUrl }}</span>
-          </div>
-          <a :href="r.webProxyUrl" target="_blank" rel="noopener">
-            <Button size="sm" variant="outline">Открыть</Button>
-          </a>
         </div>
       </div>
     </Card>

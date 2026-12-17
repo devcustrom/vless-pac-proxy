@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import com.devcustrom.wireproxy.MainActivity
 import com.devcustrom.wireproxy.core.AppSettings
 import com.devcustrom.wireproxy.core.ByeDpi
+import com.devcustrom.wireproxy.core.DpiAutoSwitcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +38,7 @@ class TelegramProxyService : Service() {
                 NotificationManager.IMPORTANCE_LOW,
             ),
         )
+        DpiAutoSwitcher.ensureStarted(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

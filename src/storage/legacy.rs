@@ -32,6 +32,7 @@ pub fn import_domains(dir: &Path, store: &Store) -> Result<()> {
             extra: crate::lists::read_domain_file(dir, "extra-domains.txt"),
             direct: crate::lists::read_domain_file(dir, "direct-domains.txt"),
             vpn_only: crate::lists::read_domain_file(dir, "vpn-only-domains.txt"),
+            dpi: Vec::new(),
         };
         if !sets.extra.is_empty() || !sets.direct.is_empty() || !sets.vpn_only.is_empty() {
             store.replace_domain_sets(&sets)?;

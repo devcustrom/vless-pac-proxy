@@ -8,19 +8,6 @@ import org.json.JSONObject
  * libXray's share-link converter.
  */
 object VpnConfigBuilder {
-    val YOUTUBE_DOMAINS = listOf(
-        "youtube.com",
-        "youtu.be",
-        "yt.be",
-        "youtube-nocookie.com",
-        "googlevideo.com",
-        "ytimg.com",
-        "ggpht.com",
-        "youtubei.googleapis.com",
-        "youtube.googleapis.com",
-        "lh3.googleusercontent.com",
-    )
-
     fun build(
         outbounds: JSONArray,
         dpi: Boolean,
@@ -136,10 +123,6 @@ object VpnConfigBuilder {
         val domains = rawDomains.map {
             if (it.startsWith("domain:") || it.startsWith("full:")) it else "domain:$it"
         }
-        val youtubeRequested = dpi || rawDomains.any { raw ->
-            val value = raw.lowercase().removePrefix("domain:").removePrefix("full:")
-            value in YOUTUBE_DOMAINS || YOUTUBE_DOMAINS.any { value.endsWith(".$it") }
-        }
         val directDpiTag = if (byedpiPort != null) "byedpi" else "direct"
         val autoDirectDomains = autoRoutes.entries
             .filter { it.key.isNotBlank() && it.value.equals("direct", ignoreCase = true) }
@@ -149,36 +132,17 @@ object VpnConfigBuilder {
             .filter { it.key.isNotBlank() && !it.value.equals("direct", ignoreCase = true) }
             .map { ruleDomain(it.key) }
             .distinct()
-        // Direct-first fallback: prefer the direct/ByeDPI path, and let
-        // Xray's observatory switch the balancer to the VPN profile when that
-        // path stops answering.
-        val useBalancer = (
-            youtubeRequested ||
-                (dpi && (domains.isNotEmpty() || autoDirectDomains.isNotEmpty()))
-            ) && directDpiTag != vpnTag
+        // Direct-first fallback: domains routed through the direct/DPI path
+        // get the VPN profile as fallback when the direct path stops answering.
+        val useBalancer =
+            dpi && (domains.isNotEmpty() || autoDirectDomains.isNotEmpty()) &&
+                directDpiTag != vpnTag
         val directRoute = if (useBalancer) {
             JSONObject().put("balancerTag", "direct-first")
         } else {
             JSONObject().put("outboundTag", directDpiTag)
         }
 
-        if (youtubeRequested) {
-            // Zaprett's strategy-yt-new-fix goes straight to ciadpi first;
-            // the balancer falls back to the VPN profile if direct is dead.
-            val youtubeRules = JSONArray(YOUTUBE_DOMAINS.map { "domain:$it" })
-            rules.put(
-                JSONObject()
-                    .put("type", "field")
-                    .put("network", "tcp")
-                    .put("domain", youtubeRules)
-                    .put("outboundTag", directDpiTag),
-            )
-            val youtubeRule = rules.getJSONObject(rules.length() - 1)
-            youtubeRule.remove("outboundTag")
-            for (key in directRoute.keys()) {
-                youtubeRule.put(key, directRoute.get(key))
-            }
-        }
         if (domains.isNotEmpty()) {
             if (dpi) {
                 val directRule = JSONObject()
@@ -218,7 +182,7 @@ object VpnConfigBuilder {
         }
         if (dpi) {
             // QUIC can't be desynced/fragmented by ByeDPI; block it globally
-            // so browsers and the YouTube app fall back to TCP.
+            // so browsers fall back to TCP.
             rules.put(
                 JSONObject()
                     .put("type", "field")
@@ -266,11 +230,7 @@ object VpnConfigBuilder {
                 .put("subjectSelector", JSONArray().put(directDpiTag))
                 .put(
                     "probeURL",
-                    if (youtubeRequested) {
-                        "https://www.youtube.com/"
-                    } else {
-                        "https://cp.cloudflare.com/generate_204"
-                    },
+                    "https://cp.cloudflare.com/generate_204",
                 )
                 .put("probeInterval", "15s")
                 .put("enableConcurrency", true)

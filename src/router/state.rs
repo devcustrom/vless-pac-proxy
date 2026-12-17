@@ -50,20 +50,11 @@ fn default_panel_port() -> u16 {
 fn default_dpi_strategy() -> String {
     "strategy-yt-new-fix".into()
 }
-fn default_local_domain() -> String {
-    "tg.lan".into()
-}
-fn default_web_proxy_user() -> String {
-    "tg".into()
-}
 fn default_lan_if() -> String {
     "br-lan".into()
 }
 fn default_lan_ip() -> String {
     "192.168.2.1".into()
-}
-fn default_mode() -> String {
-    "off".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,22 +68,25 @@ pub struct RouterSettings {
     pub lan_if: String,
     #[serde(default = "default_lan_ip")]
     pub lan_ip: String,
-    #[serde(default = "default_true")]
-    pub youtube_dpi: bool,
-    #[serde(default = "default_true")]
+    /// Глобальный выключатель способа DPI. Маршрут домена всё равно решает
+    /// route_plan (auto/direct/dpi/vpn); выключенный способ пропускается.
+    #[serde(default)]
     pub dpi_enabled: bool,
+    /// Автоматически выбранная глобальная fallback-стратегия (ручной выбор
+    /// из основного UI убран).
     #[serde(default = "default_dpi_strategy")]
     pub dpi_strategy: String,
-    #[serde(default = "default_local_domain")]
-    pub local_domain: String,
-    #[serde(default = "default_web_proxy_user")]
-    pub web_proxy_user: String,
-    #[serde(default)]
-    pub web_proxy_password: String,
     #[serde(default)]
     pub local_ip: String,
-    #[serde(default = "default_mode")]
-    pub mode: String,
+    /// Глобальный выключатель VPN-способа.
+    #[serde(default)]
+    pub vpn_enabled: Option<bool>,
+    /// Флаг миграции со старой модели mode=off|vpn|dpi.
+    #[serde(default)]
+    pub model_v2: bool,
+    /// Только для чтения старого router-state.json при миграции.
+    #[serde(default, rename = "mode", skip_serializing)]
+    pub legacy_mode: Option<String>,
 }
 
 impl Default for RouterSettings {
@@ -102,14 +96,12 @@ impl Default for RouterSettings {
             panel_token: String::new(),
             lan_if: default_lan_if(),
             lan_ip: default_lan_ip(),
-            youtube_dpi: true,
-            dpi_enabled: true,
+            dpi_enabled: false,
             dpi_strategy: default_dpi_strategy(),
-            local_domain: default_local_domain(),
-            web_proxy_user: default_web_proxy_user(),
-            web_proxy_password: String::new(),
             local_ip: String::new(),
-            mode: default_mode(),
+            vpn_enabled: None,
+            model_v2: false,
+            legacy_mode: None,
         }
     }
 }
@@ -131,15 +123,23 @@ impl RouterSettings {
         if self.panel_token.trim().is_empty() {
             self.panel_token = random_hex(16);
         }
-        if self.web_proxy_user.trim().is_empty() {
-            self.web_proxy_user = default_web_proxy_user();
+        if !self.model_v2 {
+            // Старая модель имела взаимоисключающие mode=off|vpn|dpi и
+            // отдельный чекбокс youtubeDpi. Переводим в независимые
+            // выключатели способов; YouTube-исключений больше нет.
+            let old = self.legacy_mode.as_deref().unwrap_or("off");
+            let old_dpi = self.dpi_enabled;
+            self.vpn_enabled = Some(old == "vpn");
+            self.dpi_enabled = match old {
+                "dpi" => true,
+                "vpn" => old_dpi,
+                _ => false,
+            };
+            self.model_v2 = true;
+            self.legacy_mode = None;
         }
-        self.web_proxy_user = self.web_proxy_user.trim().to_string();
-        if self.web_proxy_password.trim().is_empty() {
-            self.web_proxy_password = random_hex(16);
-        }
-        if self.mode != "off" && self.mode != "vpn" && self.mode != "dpi" {
-            self.mode = "off".into();
+        if self.vpn_enabled.is_none() {
+            self.vpn_enabled = Some(false);
         }
         if self.panel_port == 0 {
             self.panel_port = default_panel_port();
@@ -153,10 +153,19 @@ impl RouterSettings {
         if self.lan_ip.trim().is_empty() {
             self.lan_ip = default_lan_ip();
         }
-        if self.local_domain.trim().is_empty() {
-            self.local_domain = default_local_domain();
-        }
-        self.local_domain = self.local_domain.trim().to_lowercase();
+        self.dpi_strategy = self.dpi_strategy.trim().to_string();
+        self.lan_if = self.lan_if.trim().to_string();
+        self.lan_ip = self.lan_ip.trim().to_string();
+        self.local_ip = self.local_ip.trim().to_string();
+    }
+
+    pub fn vpn_enabled(&self) -> bool {
+        self.vpn_enabled.unwrap_or(false)
+    }
+
+    /// Шлюз активен, если включён хотя бы один способ обхода.
+    pub fn gateway_requested(&self) -> bool {
+        self.vpn_enabled() || self.dpi_enabled
     }
 }
 
@@ -277,30 +286,20 @@ impl From<LegacySettings> for RouterSettings {
             panel_token: value.panel_token,
             lan_if: if value.lan_if.trim().is_empty() { "br-lan".into() } else { value.lan_if },
             lan_ip: if value.lan_ip.trim().is_empty() { "192.168.2.1".into() } else { value.lan_ip },
-            youtube_dpi: value.youtube_dpi,
             dpi_enabled: value.dpi_enabled,
             dpi_strategy: if value.dpi_strategy.trim().is_empty() {
                 "strategy-yt-new-fix".into()
             } else {
                 value.dpi_strategy
             },
-            local_domain: if value.local_domain.trim().is_empty() {
-                "tg.lan".into()
-            } else {
-                value.local_domain
-            },
-            web_proxy_user: if value.web_proxy_user.trim().is_empty() {
-                "tg".into()
-            } else {
-                value.web_proxy_user
-            },
-            web_proxy_password: value.web_proxy_password,
             local_ip: value.local_ip,
-            mode: if matches!(value.mode.as_str(), "vpn" | "dpi" | "off") {
+            vpn_enabled: None,
+            model_v2: false,
+            legacy_mode: Some(if matches!(value.mode.as_str(), "vpn" | "dpi" | "off") {
                 value.mode
             } else {
                 "off".into()
-            },
+            }),
         }
     }
 }
@@ -452,6 +451,7 @@ pub fn migrate_legacy(dir: &Path) -> Result<bool> {
                         extra: sets.extra,
                         direct: seed_direct,
                         vpn_only: sets.vpn_only,
+                        dpi: sets.dpi,
                     })?;
                 }
             }
@@ -640,7 +640,8 @@ mod tests {
         assert!(!dir.join("state.json").exists());
         assert!(dir.join("state.legacy.json").exists());
         let file = RouterFileState::load_or_default(&dir).unwrap();
-        assert_eq!(file.settings.mode, "dpi");
+        assert!(!file.settings.vpn_enabled());
+        assert!(file.settings.dpi_enabled);
         assert_eq!(file.settings.panel_port, 8787);
         assert!(!file.settings.panel_token.is_empty());
         assert!(file.strategies.iter().any(|s| s.id == "strategy-yt-new-fix"));
