@@ -55,6 +55,7 @@ code{background:#0b0d12;padding:2px 6px;border-radius:6px;word-break:break-all}
     <div id="runtimeError" class="error"></div>
     <div class="section"><div class="small muted">Локальный домен Telegram: <a id="localDomainLink" href="#" target="_blank" style="color:var(--accent)"></a> · запасная ссылка по IP: <a id="localDomainIpLink" href="#" target="_blank" style="color:var(--accent)"></a></div></div>
     <div class="section"><div class="small muted">Telegram Web на роутере: <a id="webProxyLink" href="#" target="_blank" style="color:var(--accent)"></a></div></div>
+    <div class="section"><div class="small muted">HTTP/HTTPS web-proxy: <code id="webProxyAddr"></code> · логин: <code id="webProxyUser"></code> · пароль: <code id="webProxyPass"></code></div></div>
     <div class="section"><div class="small muted">Telegram-ссылка:</div><code id="tgLink" style="display:block;margin-top:4px"></code></div>
   </section>
 
@@ -181,6 +182,7 @@ function render() {
   $('localDomainLink').href = S.localDomainUrl; $('localDomainLink').textContent = S.localDomainUrl;
   $('localDomainIpLink').href = S.localDomainIpUrl || ('http://' + S.settings.localIp); $('localDomainIpLink').textContent = S.localDomainIpUrl || ('http://' + S.settings.localIp);
   $('webProxyLink').href = S.webProxyUrl || ('http://' + S.settings.lanIp + ':8790/k/'); $('webProxyLink').textContent = S.webProxyUrl || ('http://' + S.settings.lanIp + ':8790/k/');
+  if (S.webProxy) { $('webProxyAddr').textContent = S.webProxy.host + ':' + S.webProxy.port; $('webProxyUser').textContent = S.webProxy.user; $('webProxyPass').textContent = S.webProxy.password; }
   $('tgLink').textContent = S.telegramLink;
 
   if (document.activeElement !== $('directDomains')) $('directDomains').value = (S.settings.directDomains || []).join('\n');

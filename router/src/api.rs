@@ -159,6 +159,12 @@ async fn status_json(state: &Arc<AppState>) -> Value {
         "localDomainUrl": format!("http://{}", stored.settings.local_domain),
         "localDomainIpUrl": format!("http://{}", stored.settings.effective_local_ip()),
         "webProxyUrl": format!("http://{}:{}/k/", stored.settings.lan_ip, crate::tgweb::TG_WEB_PORT),
+        "webProxy": {
+            "host": stored.settings.lan_ip,
+            "port": crate::webproxy::WEB_PROXY_PORT,
+            "user": stored.settings.web_proxy_user,
+            "password": stored.settings.web_proxy_password
+        },
         "routes": {
             "directConfigured": xray_config::direct_domains_count(&stored.settings)
         }

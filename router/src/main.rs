@@ -6,6 +6,7 @@ mod runtime;
 mod state;
 mod strategies;
 mod tgweb;
+mod webproxy;
 mod xray_config;
 
 use std::collections::VecDeque;
@@ -139,6 +140,28 @@ async fn main() -> Result<()> {
                 None
             }
         };
+    let webproxy_listener =
+        match tokio::net::TcpListener::bind(("0.0.0.0", webproxy::WEB_PROXY_PORT)).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                log_line(&format!(
+                    "web-proxy не запущен (порт {}): {error}",
+                    webproxy::WEB_PROXY_PORT
+                ));
+                None
+            }
+        };
+    let webproxy_user = stored.settings.web_proxy_user.clone();
+    let webproxy_password = stored.settings.web_proxy_password.clone();
+    let webproxy_server = tokio::spawn(async move {
+        if let Some(listener) = webproxy_listener {
+            log_line(&format!(
+                "HTTP/HTTPS web-proxy слушает 0.0.0.0:{}",
+                webproxy::WEB_PROXY_PORT
+            ));
+            webproxy::run(listener, webproxy_user, webproxy_password).await;
+        }
+    });
     let panel_server = tokio::spawn(async move {
         if let Err(error) = axum::serve(panel_listener, panel_router).await {
             log_line(&format!("панель остановлена: {error}"));
@@ -178,6 +201,7 @@ async fn main() -> Result<()> {
     panel_server.abort();
     tg_server.abort();
     tgweb_server.abort();
+    webproxy_server.abort();
     Ok(())
 }
 

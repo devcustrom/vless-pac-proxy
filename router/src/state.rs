@@ -58,6 +58,9 @@ fn default_dpi_strategy() -> String {
 fn default_local_domain() -> String {
     "tg.lan".into()
 }
+fn default_web_proxy_user() -> String {
+    "tg".into()
+}
 fn default_lan_if() -> String {
     "br-lan".into()
 }
@@ -95,6 +98,10 @@ pub struct Settings {
     pub telegram_secret: String,
     #[serde(default = "default_local_domain")]
     pub local_domain: String,
+    #[serde(default = "default_web_proxy_user")]
+    pub web_proxy_user: String,
+    #[serde(default)]
+    pub web_proxy_password: String,
     #[serde(default)]
     pub local_ip: String,
     #[serde(default = "default_mode")]
@@ -118,6 +125,8 @@ impl Default for Settings {
             telegram_port: default_tg_port(),
             telegram_secret: String::new(),
             local_domain: default_local_domain(),
+            web_proxy_user: default_web_proxy_user(),
+            web_proxy_password: String::new(),
             local_ip: String::new(),
             mode: default_mode(),
             active_profile: None,
@@ -203,6 +212,13 @@ impl StoredState {
         }
         if self.settings.telegram_secret.trim().is_empty() {
             self.settings.telegram_secret = random_hex(16);
+        }
+        if self.settings.web_proxy_user.trim().is_empty() {
+            self.settings.web_proxy_user = default_web_proxy_user();
+        }
+        self.settings.web_proxy_user = self.settings.web_proxy_user.trim().to_string();
+        if self.settings.web_proxy_password.trim().is_empty() {
+            self.settings.web_proxy_password = random_hex(16);
         }
         if self.settings.mode != "off" && self.settings.mode != "vpn" && self.settings.mode != "dpi" {
             self.settings.mode = "off".into();
