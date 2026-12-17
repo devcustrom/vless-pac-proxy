@@ -158,6 +158,7 @@ async fn status_json(state: &Arc<AppState>) -> Value {
         "telegramLink": telegram_link,
         "localDomainUrl": format!("http://{}", stored.settings.local_domain),
         "localDomainIpUrl": format!("http://{}", stored.settings.effective_local_ip()),
+        "webProxyUrl": format!("http://{}:{}/k/", stored.settings.lan_ip, crate::tgweb::TG_WEB_PORT),
         "routes": {
             "directConfigured": xray_config::direct_domains_count(&stored.settings)
         }

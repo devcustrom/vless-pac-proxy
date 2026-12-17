@@ -5,6 +5,7 @@ mod profiles;
 mod runtime;
 mod state;
 mod strategies;
+mod tgweb;
 mod xray_config;
 
 use std::collections::VecDeque;
@@ -120,6 +121,24 @@ async fn main() -> Result<()> {
 
     let panel_router = api::panel_router(app_state.clone());
     let tg_router = api::tg_page_router(app_state.clone());
+    let tgweb_router = match tgweb::state() {
+        Ok(web_state) => Some(tgweb::router(web_state)),
+        Err(error) => {
+            log_line(&format!("Telegram Web прокси не создан: {error:#}"));
+            None
+        }
+    };
+    let tgweb_listener =
+        match tokio::net::TcpListener::bind(("0.0.0.0", tgweb::TG_WEB_PORT)).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                log_line(&format!(
+                    "Telegram Web прокси не запущен (порт {}): {error}",
+                    tgweb::TG_WEB_PORT
+                ));
+                None
+            }
+        };
     let panel_server = tokio::spawn(async move {
         if let Err(error) = axum::serve(panel_listener, panel_router).await {
             log_line(&format!("панель остановлена: {error}"));
@@ -129,6 +148,13 @@ async fn main() -> Result<()> {
         if let Some(listener) = tg_listener {
             if let Err(error) = axum::serve(listener, tg_router).await {
                 log_line(&format!("Telegram-страница остановлена: {error}"));
+            }
+        }
+    });
+    let tgweb_server = tokio::spawn(async move {
+        if let (Some(listener), Some(router)) = (tgweb_listener, tgweb_router) {
+            if let Err(error) = axum::serve(listener, router).await {
+                log_line(&format!("Telegram Web прокси остановлен: {error}"));
             }
         }
     });
@@ -151,6 +177,7 @@ async fn main() -> Result<()> {
     runtime.shutdown().await;
     panel_server.abort();
     tg_server.abort();
+    tgweb_server.abort();
     Ok(())
 }
 
