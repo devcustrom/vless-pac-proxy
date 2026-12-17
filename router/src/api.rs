@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use include_dir::{include_dir, Dir};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
@@ -17,6 +18,9 @@ use crate::runtime::{self, Runtime};
 use crate::state::{random_hex, StoredState, APP_VERSION};
 use crate::strategies;
 use crate::xray_config;
+
+/// Общий веб-фронтенд приложения (Vue + Vite), тот же, что у desktop-панели.
+static UI: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../web/dist");
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -55,6 +59,7 @@ pub fn panel_router(state: Arc<AppState>) -> Router {
         .route("/api/strategies/select", post(strategies_select))
         .route("/api/strategies/auto", post(strategies_auto))
         .route("/health", get(health))
+        .fallback(static_files)
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state);
     routes
@@ -72,7 +77,7 @@ async fn auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if path == "/" || path == "/api/login" || path == "/health" {
+    if !path.starts_with("/api/") || path == "/api/login" || path == "/health" {
         return next.run(req).await;
     }
     let provided = req
@@ -88,8 +93,59 @@ async fn auth_middleware(
     }
 }
 
-async fn panel_page() -> Html<&'static str> {
-    Html(include_str!("../panel/index.html"))
+fn panel_index() -> String {
+    let mut html = UI
+        .get_file("index.html")
+        .and_then(|file| file.contents_utf8())
+        .unwrap_or("")
+        .to_string();
+    html = html.replace(
+        "</head>",
+        "<script>window.__WPR_ROUTER__=true;</script></head>",
+    );
+    html
+}
+
+async fn panel_page() -> Html<String> {
+    Html(panel_index())
+}
+
+fn asset_content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn static_files(uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    if raw_path.starts_with("api/") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    if raw_path.is_empty() {
+        return panel_page().await.into_response();
+    }
+    if let Some(file) = UI.get_file(raw_path) {
+        let mime = asset_content_type(raw_path);
+        return (
+            [(header::CONTENT_TYPE, mime)],
+            file.contents().to_vec(),
+        )
+            .into_response();
+    }
+    if raw_path.starts_with("assets/") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    panel_page().await.into_response()
 }
 
 async fn health() -> Json<Value> {

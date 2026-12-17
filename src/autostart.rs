@@ -31,6 +31,29 @@ pub fn ensure_current(dir: &Path) -> Result<()> {
     imp::ensure_current(dir)
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+mod imp {
+    use anyhow::Result;
+    use std::path::Path;
+
+    pub fn install(_dir: &Path) -> Result<()> {
+        // На Linux/OpenWrt запуском управляет procd/service-менеджер.
+        Ok(())
+    }
+
+    pub fn uninstall() -> Result<()> {
+        Ok(())
+    }
+
+    pub fn installed() -> bool {
+        false
+    }
+
+    pub fn ensure_current(_dir: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use anyhow::{Context, Result};
