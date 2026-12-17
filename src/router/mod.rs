@@ -3,6 +3,7 @@
 pub mod api;
 pub mod dns;
 pub mod engines;
+pub mod lan_page;
 pub mod runtime;
 pub mod state;
 pub mod strategies;
@@ -172,6 +173,15 @@ pub fn status_json(st: &AppState) -> Value {
         .map(|sets| sets.direct)
         .unwrap_or_default();
     let active = st.store.active_xray_profile().ok().flatten();
+    let local_domains = st
+        .local_domains
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default();
+    let telegram_domain = local_domains
+        .iter()
+        .find(|item| item.port == runtime::TG_PAGE_PORT)
+        .map(|item| item.domain.clone());
     let dpi_strategy_name = strategies::strategy_name(&file, &file.settings.dpi_strategy);
     json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -182,7 +192,7 @@ pub fn status_json(st: &AppState) -> Value {
             "dpiEnabled": file.settings.dpi_enabled,
             "dpiStrategy": file.settings.dpi_strategy,
             "dpiStrategyName": dpi_strategy_name,
-            "localDomain": file.settings.local_domain,
+            "localDomain": telegram_domain,
             "localIp": file.settings.effective_local_ip(),
             "lanIp": file.settings.lan_ip,
             "lanIf": file.settings.lan_if,
@@ -201,7 +211,7 @@ pub fn status_json(st: &AppState) -> Value {
         "strategies": file.strategies,
         "strategiesUpdatedAt": file.strategies_updated_at,
         "telegramLink": link,
-        "localDomainUrl": format!("http://{}", file.settings.local_domain),
+        "localDomainUrl": telegram_domain.as_ref().map(|domain| format!("http://{domain}")),
         "localDomainIpUrl": format!("http://{}", file.settings.effective_local_ip()),
         "webProxyUrl": format!("http://{}:{}/k/", file.settings.lan_ip, tgweb::TG_WEB_PORT),
         "webProxy": {
@@ -250,6 +260,15 @@ fn fingerprint(st: &AppState, ctx: &RouterContext) -> String {
     let active = st.store.active_xray_profile().ok().flatten();
     let sets = st.store.domain_sets().unwrap_or_default();
     let desktop = st.settings_snapshot();
+    let local_domains = st
+        .local_domains
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default();
+    let local_domains: Vec<Value> = local_domains
+        .iter()
+        .map(|item| json!({ "domain": item.domain, "port": item.port }))
+        .collect();
     let engine_present = |name: &str| st.dir.join(name).is_file() || st.dir.join("bin").join(name).is_file();
     let value = json!({
         "file": file,
@@ -258,6 +277,7 @@ fn fingerprint(st: &AppState, ctx: &RouterContext) -> String {
             "config": row.config_json,
         })),
         "direct": sets.direct,
+        "localDomains": local_domains,
         "telegram": {
             "enabled": desktop.telegram_enabled,
             "port": desktop.telegram_port,
@@ -282,12 +302,16 @@ pub async fn apply_now(st: &Arc<AppState>) {
     let Some(ctx) = context() else {
         return;
     };
+    // Фиксируем снимок ДО применения: если настройки изменились во время
+    // apply (VLESS/DPI/локальные домены), watcher увидит разницу и применит
+    // их следующим тиком, а не проглотит изменение.
+    let before = fingerprint(st, ctx);
     match runtime::apply(ctx, st).await {
         Ok(()) => {
-            let after = fingerprint(st, ctx);
             if let Ok(mut guard) = ctx.last_fingerprint.lock() {
-                *guard = Some(after);
+                *guard = Some(before);
             }
+            ctx.wake.notify_one();
         }
         Err(error) => crate::wlog!("router: ошибка применения — {error:#}"),
     }
@@ -344,6 +368,121 @@ async fn ensure_tgws_sidecar(data_dir: &Path) -> Result<bool> {
     std::fs::rename(&tmp, &target)?;
     crate::wlog!("router: tgws-proxy скачан");
     Ok(true)
+}
+
+fn seed_tg_local_domain(st: &Arc<AppState>, ctx: &RouterContext) -> Result<()> {
+    if st.store.meta_get("router_tg_domain_seeded")?.is_some() {
+        return Ok(());
+    }
+    let mut list = st
+        .local_domains
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default();
+    if !list
+        .iter()
+        .any(|item| item.port == runtime::TG_PAGE_PORT)
+    {
+        let mut domain = ctx
+            .file_snapshot()
+            .settings
+            .local_domain
+            .trim()
+            .to_lowercase();
+        if domain.is_empty() {
+            domain = "tg.lan".into();
+        }
+        list.retain(|item| item.domain != domain);
+        list.push(crate::net::local_proxy::LocalDomain {
+            domain,
+            port: runtime::TG_PAGE_PORT,
+        });
+        st.set_local_domains(&list)?;
+    }
+    st.store
+        .meta_set("router_tg_domain_seeded", &chrono::Utc::now().to_rfc3339())?;
+    Ok(())
+}
+
+/// Меняет домен страницы Telegram, сохраняя одну запись local_domains
+/// с портом TG_PAGE_PORT.
+pub fn replace_telegram_domain_in_store(st: &Arc<AppState>, domain: &str) -> Result<()> {
+    let domain = domain.trim().to_lowercase();
+    if domain.is_empty() {
+        anyhow::bail!("пустой домен");
+    }
+    let mut list = st
+        .local_domains
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default();
+    list.retain(|item| item.port != runtime::TG_PAGE_PORT && item.domain != domain);
+    list.push(crate::net::local_proxy::LocalDomain {
+        domain,
+        port: runtime::TG_PAGE_PORT,
+    });
+    st.set_local_domains(&list)?;
+    Ok(())
+}
+
+/// На LAN браузеры всегда резолвят *.localhost в петлю устройства — такие
+/// записи переносим в *.lan, чтобы они работали как обычные локальные домены.
+fn normalize_lan_domains(st: &Arc<AppState>) -> Result<()> {
+    let list = st
+        .local_domains
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default();
+    let mut next: Vec<crate::net::local_proxy::LocalDomain> = Vec::new();
+    let mut changed = false;
+    for item in list {
+        let domain = item.domain.trim().to_lowercase();
+        let domain = if let Some(prefix) = domain.strip_suffix(".localhost") {
+            changed = true;
+            format!("{prefix}.lan")
+        } else {
+            if domain != item.domain {
+                changed = true;
+            }
+            domain
+        };
+        if domain.is_empty() || next.iter().any(|existing| existing.domain == domain) {
+            changed = true;
+            continue;
+        }
+        next.push(crate::net::local_proxy::LocalDomain {
+            domain,
+            port: item.port,
+        });
+    }
+    if changed {
+        st.set_local_domains(&next)?;
+    }
+    Ok(())
+}
+
+pub fn set_telegram_domain(st: &Arc<AppState>, domain: &str) -> Result<()> {
+    replace_telegram_domain_in_store(st, domain)?;
+    if let Some(ctx) = context() {
+        let mut file = ctx.file_snapshot();
+        file.settings.local_domain = domain.trim().to_lowercase();
+        ctx.save_file(&file)?;
+        ctx.wake.notify_one();
+    }
+    Ok(())
+}
+
+/// Выключает VPN/DPI-шлюз (используется при отключении канала VLESS).
+pub fn force_mode_off() -> Result<()> {
+    if let Some(ctx) = context() {
+        let mut file = ctx.file_snapshot();
+        if file.settings.mode != "off" {
+            file.settings.mode = "off".into();
+            ctx.save_file(&file)?;
+        }
+        ctx.wake.notify_one();
+    }
+    Ok(())
 }
 
 pub async fn run() -> Result<()> {
@@ -419,6 +558,12 @@ pub async fn run() -> Result<()> {
         next_settings.telegram_port = 1443;
     }
     st.update_settings(|settings| *settings = next_settings.clone())?;
+    if let Err(error) = seed_tg_local_domain(&st, &ctx) {
+        crate::wlog!("router: не удалось добавить tg-домен в локальные домены — {error:#}");
+    }
+    if let Err(error) = normalize_lan_domains(&st) {
+        crate::wlog!("router: не удалось нормализовать локальные домены — {error:#}");
+    }
 
     if !data_dir.join("tgws-proxy").is_file() {
         let dir = data_dir.clone();
@@ -452,24 +597,23 @@ pub async fn run() -> Result<()> {
         }
     });
 
-    // Страница локального домена (tg.lan -> alias .254:80 redirect :8788).
+    // LAN HTTP-роутер локальных доменов: tg.lan -> страница Telegram с QR,
+    // остальные записи local_domains проксируются по Host на свои порты.
     let tg_listener = match tokio::net::TcpListener::bind(("0.0.0.0", runtime::TG_PAGE_PORT)).await
     {
         Ok(listener) => Some(listener),
         Err(error) => {
             crate::wlog!(
-                "router: страница Telegram-домена не запущена (порт {}): {error}",
+                "router: LAN-страница не запущена (порт {}): {error}",
                 runtime::TG_PAGE_PORT
             );
             None
         }
     };
-    let tg_router = api::tg_page_router(st.clone());
+    let lan_state = st.clone();
     let tg_server = tokio::spawn(async move {
         if let Some(listener) = tg_listener {
-            if let Err(error) = axum::serve(listener, tg_router).await {
-                crate::wlog!("router: Telegram-страница остановлена — {error}");
-            }
+            lan_page::serve(lan_state, listener).await;
         }
     });
 

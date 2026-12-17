@@ -2,7 +2,9 @@
 import SettingsCard from '@/components/SettingsCard.vue'
 import UpdateCard from '@/components/UpdateCard.vue'
 import BackupCard from '@/components/BackupCard.vue'
+import RouterSettingsCard from '@/components/RouterSettingsCard.vue'
 
+const routerMode = !!window.__WPC_ROUTER__
 defineProps({ s: { type: Object, required: true } })
 </script>
 
@@ -12,8 +14,9 @@ defineProps({ s: { type: Object, required: true } })
       <SettingsCard :s="s" />
     </div>
     <div class="space-y-4">
-      <UpdateCard />
-      <BackupCard />
+      <RouterSettingsCard v-if="routerMode" :s="s" />
+      <UpdateCard v-if="!routerMode" />
+      <BackupCard v-if="!routerMode" />
     </div>
   </div>
 </template>

@@ -11,6 +11,8 @@ import DomainAddForm from '@/components/DomainAddForm.vue'
 import OverflowMenu from '@/components/ui/OverflowMenu.vue'
 
 const props = defineProps({ s: { type: Object, required: true } })
+const routerMode = !!window.__WPC_ROUTER__
+const httpHref = (domain) => routerMode ? `http://${domain}` : `http://${domain}${httpPort()}`
 
 const probes = reactive({})
 const certBusy = ref(false)
@@ -105,7 +107,9 @@ async function probe(name) {
 <template>
   <Card
     title="Локальные домены"
-    description="Домен → локальный порт, HTTP/HTTPS через свой CA. WebSocket поддерживается."
+    :description="routerMode
+      ? 'Домены локальной сети → порты на роутере. HTTP по порту 80, без CA и hosts.'
+      : 'Домен → локальный порт, HTTP/HTTPS через свой CA. WebSocket поддерживается.'"
   >
     <template #icon>
       <Globe class="h-4 w-4 text-primary" />
@@ -122,20 +126,22 @@ async function probe(name) {
 
       <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <Badge variant="outline">HTTP :{{ lp().port ?? '—' }}</Badge>
-        <Badge variant="outline">HTTPS :{{ lp().httpsPort ?? '—' }}</Badge>
-        <Badge :variant="s.caTrusted ? 'success' : 'secondary'">
-          {{ s.caTrusted ? 'CA доверенный' : 'CA не установлен' }}
-        </Badge>
-        <Button
-          v-if="!s.caTrusted"
-          size="sm"
-          variant="outline"
-          :loading="certBusy"
-          @click="install"
-        >
-          <LockKeyhole class="h-3.5 w-3.5" />
-          Установить сертификаты
-        </Button>
+        <template v-if="!routerMode">
+          <Badge variant="outline">HTTPS :{{ lp().httpsPort ?? '—' }}</Badge>
+          <Badge :variant="s.caTrusted ? 'success' : 'secondary'">
+            {{ s.caTrusted ? 'CA доверенный' : 'CA не установлен' }}
+          </Badge>
+          <Button
+            v-if="!s.caTrusted"
+            size="sm"
+            variant="outline"
+            :loading="certBusy"
+            @click="install"
+          >
+            <LockKeyhole class="h-3.5 w-3.5" />
+            Установить сертификаты
+          </Button>
+        </template>
         <Button
           size="sm"
           class="ml-auto"
@@ -147,9 +153,9 @@ async function probe(name) {
         </Button>
       </div>
 
-      <div v-if="lp().error || lp().httpsError" class="space-y-1 text-xs text-destructive">
+      <div v-if="lp().error || (!routerMode && lp().httpsError)" class="space-y-1 text-xs text-destructive">
         <div v-if="lp().error">http: {{ lp().error }}</div>
-        <div v-if="lp().httpsError">https: {{ lp().httpsError }}</div>
+        <div v-if="!routerMode && lp().httpsError">https: {{ lp().httpsError }}</div>
       </div>
 
       <ul v-if="lp().domains?.length" class="divide-y rounded-lg border">
@@ -158,15 +164,16 @@ async function probe(name) {
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2 text-sm">
                 <a
-                  :href="`http://${item.domain}${httpPort()}`"
+                  :href="httpHref(item.domain)"
                   target="_blank"
                   rel="noopener"
                   class="inline-flex items-center gap-1 font-medium hover:underline"
                 >
-                  http://{{ item.domain }}{{ httpPort() }}
+                  {{ httpHref(item.domain) }}
                   <ExternalLink class="h-3 w-3" />
                 </a>
                 <a
+                  v-if="!routerMode"
                   :href="`https://${item.domain}${httpsPort()}`"
                   target="_blank"
                   rel="noopener"
@@ -174,7 +181,10 @@ async function probe(name) {
                 >
                   https://{{ item.domain }}{{ httpsPort() }}
                 </a>
-                <span class="text-xs text-muted-foreground">→ 127.0.0.1:{{ item.port }}</span>
+                <Badge v-if="routerMode && item.port === 8788" variant="success">Telegram QR</Badge>
+                <span class="text-xs text-muted-foreground">
+                  {{ routerMode ? `→ порт ${item.port}` : `→ 127.0.0.1:${item.port}` }}
+                </span>
               </div>
               <div v-if="probes[item.domain]" class="text-xs">
                 <Badge :variant="probes[item.domain].status ? 'success' : 'destructive'">
@@ -209,7 +219,14 @@ async function probe(name) {
       </ul>
       <p v-else class="text-xs text-muted-foreground">Локальные домены не настроены.</p>
 
-      <div class="space-y-1 rounded-lg border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+      <div v-if="routerMode" class="space-y-1 rounded-lg border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+        <p>
+          На NanoPi домены резолвятся в {{ s.router?.settings?.localIp || '192.168.2.254' }} и открываются по HTTP на порту 80.
+          Запись с портом 8788 — страница Telegram с QR-кодом; остальные записи проксируются по Host на указанные порты.
+        </p>
+      </div>
+
+      <div v-if="!routerMode" class="space-y-1 rounded-lg border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
         <p>
           <code>*.localhost</code> браузеры резолвят сами — hosts не нужен.
           Для настоящих имён (например, <code>app.example.com</code>) нужна
@@ -244,7 +261,7 @@ async function probe(name) {
   >
     <DomainAddForm
       show-port
-      placeholder="app.example.com или ссылка с портом"
+      :placeholder="routerMode ? 'panel.lan или ссылка с портом' : 'app.example.com или ссылка с портом'"
       :submit="addDomain"
       :loading="addLoading"
       :disabled="!!removing || applyBusy"

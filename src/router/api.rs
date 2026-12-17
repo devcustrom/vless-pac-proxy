@@ -198,6 +198,13 @@ async fn config_post(
         if !valid_domain_name(&domain) {
             return bad("Некорректный локальный домен").into_response();
         }
+        if let Err(error) = crate::router::replace_telegram_domain_in_store(&st, &domain) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{error:#}") })),
+            )
+                .into_response();
+        }
         file.settings.local_domain = domain;
     }
     if let Some(value) = body.get("youtubeDpi").and_then(Value::as_bool) {
@@ -222,9 +229,28 @@ async fn config_post(
         }
         file.settings.web_proxy_user = user.to_string();
     }
+    let previous_mode = ctx.file_snapshot().settings.mode;
     if let Some(value) = body.get("mode").and_then(Value::as_str) {
         if !matches!(value, "off" | "vpn" | "dpi") {
             return bad("mode должен быть off|vpn|dpi").into_response();
+        }
+        if value != "off" {
+            if let Err(error) = st.update_settings(|settings| settings.xray_enabled = true) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("{error:#}") })),
+                )
+                    .into_response();
+            }
+        } else if previous_mode != "off" {
+            if let Err(error) = st.update_settings(|settings| settings.xray_enabled = false) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("{error:#}") })),
+                )
+                    .into_response();
+            }
+            st.xr.stop();
         }
         file.settings.mode = value.to_string();
     }
@@ -327,6 +353,7 @@ async fn disconnect_post(State(st): State<Arc<AppState>>) -> Response {
         return bad("router mode disabled").into_response();
     };
     let mut file = ctx.file_snapshot();
+    let was_active = file.settings.mode != "off";
     file.settings.mode = "off".into();
     if let Err(error) = ctx.save_file(&file) {
         return (
@@ -334,6 +361,10 @@ async fn disconnect_post(State(st): State<Arc<AppState>>) -> Response {
             Json(json!({ "error": format!("{error:#}") })),
         )
             .into_response();
+    }
+    if was_active {
+        let _ = st.update_settings(|settings| settings.xray_enabled = false);
+        st.xr.stop();
     }
     crate::router::notify_apply();
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -353,6 +384,13 @@ async fn dpi_only(
         return bad("router mode disabled").into_response();
     };
     let mut file = ctx.file_snapshot();
+    let previous = file.settings.mode.clone();
+    if body.enabled {
+        let _ = st.update_settings(|settings| settings.xray_enabled = true);
+    } else if previous == "dpi" {
+        let _ = st.update_settings(|settings| settings.xray_enabled = false);
+        st.xr.stop();
+    }
     file.settings.mode = if body.enabled { "dpi".into() } else { "off".into() };
     if let Err(error) = ctx.save_file(&file) {
         return (

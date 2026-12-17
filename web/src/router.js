@@ -8,12 +8,7 @@ const routes = [
     component: () => import('./views/OverviewView.vue'),
     meta: { title: 'Обзор' },
   },
-  {
-    path: '/router',
-    name: 'router',
-    component: () => import('./views/RouterView.vue'),
-    meta: { title: 'Роутер' },
-  },
+  { path: '/router', redirect: '/overview' },
   { path: '/configs', redirect: '/channels' },
   {
     path: '/channels',

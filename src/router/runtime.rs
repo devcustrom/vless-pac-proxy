@@ -100,6 +100,13 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
     // 2) Конфиг Xray и запуск движка.
     let mut xray_wanted = mode == "vpn" || mode == "dpi";
     let mut gateway_allowed = xray_wanted;
+    if mode != "off" && !desktop.xray_enabled {
+        let message = "Канал Xray/VLESS выключен".to_string();
+        crate::logging::log(&message);
+        errors.push(message);
+        gateway_allowed = false;
+        xray_wanted = false;
+    } else {
     match mode {
         "vpn" => {
             match apply_vpn_config(ctx, st, &settings).await {
@@ -132,6 +139,8 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
             }
         }
     }
+
+    }
     if xray_wanted && !gateway_allowed {
         xray_wanted = false;
     }
@@ -148,13 +157,23 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
     // 3) Firewall + DNS local-домен (нужен и в выключенном режиме для tg.lan).
     let local_ip = settings.effective_local_ip();
     let lan_if = safe_ifname(&settings.lan_if);
-    let nft_active = mode != "off" || desktop.telegram_enabled;
+    let domain_names: Vec<String> = st
+        .local_domains
+        .lock()
+        .map(|list| {
+            list.iter()
+                .map(|item| item.domain.trim().to_lowercase())
+                .filter(|domain| !domain.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let nft_active = mode != "off" || desktop.telegram_enabled || !domain_names.is_empty();
     let mut nft_installed = false;
     if nft_active {
         {
             let dns_config = crate::router::dns_config();
             let mut dns = dns_config.write().await;
-            dns.local_domain = Some(settings.local_domain.trim().to_lowercase());
+            dns.local_domains = domain_names.clone();
             dns.local_ip = local_ip.parse::<Ipv4Addr>().ok();
         }
         if skip_firewall {
@@ -186,9 +205,9 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
     }
     if !skip_firewall {
     if let Err(error) = if nft_active {
-        sync_dnsmasq_hosts(&ctx.data_dir, Some(&settings.local_domain), Some(&local_ip)).await
+        sync_dnsmasq_hosts(&ctx.data_dir, &domain_names, Some(&local_ip)).await
     } else {
-        sync_dnsmasq_hosts(&ctx.data_dir, None, None).await
+        sync_dnsmasq_hosts(&ctx.data_dir, &[], None).await
     } {
         let message = format!("dnsmasq: {error:#}");
         crate::logging::log(&message);
@@ -240,7 +259,6 @@ async fn apply_vpn_config(
         if !st.dir.join("xray-config.json").is_file() {
             bail!("xray-config.json не создан");
         }
-        ensure_desktop_xray_enabled(st, true)?;
         let _ = st.xr.restart_and_wait().await;
         return Ok(true);
     }
@@ -260,7 +278,6 @@ async fn apply_vpn_config(
         }
         let config = xray_config::build_wireproxy_vpn_config(&st.store, settings, ctx.byedpi_port());
         write_xray_config(&st.dir, &config)?;
-        ensure_desktop_xray_enabled(st, true)?;
         let _ = st.xr.restart_and_wait().await;
         return Ok(true);
     }
@@ -285,7 +302,6 @@ async fn apply_dpi_config(
         (byedpi_port > 0).then_some(byedpi_port),
     );
     write_xray_config(&st.dir, &config)?;
-    ensure_desktop_xray_enabled(st, true)?;
     let _ = st.xr.restart_and_wait().await;
     let _ = file;
     Ok(())
@@ -304,12 +320,6 @@ async fn restore_desktop_config(st: &Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
-fn ensure_desktop_xray_enabled(st: &Arc<AppState>, enabled: bool) -> Result<()> {
-    if st.settings_snapshot().xray_enabled != enabled {
-        st.update_settings(|settings| settings.xray_enabled = enabled)?;
-    }
-    Ok(())
-}
 
 fn write_xray_config(dir: &Path, config: &serde_json::Value) -> Result<()> {
     let target = crate::paths::in_dir(dir, "xray-config.json")?;
@@ -545,12 +555,12 @@ async fn setup_firewall(
 
 async fn sync_dnsmasq_hosts(
     data_dir: &Path,
-    domain: Option<&str>,
+    domains: &[String],
     ip: Option<&str>,
 ) -> Result<()> {
     #[cfg(not(unix))]
     {
-        let _ = (data_dir, domain, ip);
+        let _ = (data_dir, domains, ip);
         Ok(())
     }
     #[cfg(unix)]
@@ -562,15 +572,18 @@ async fn sync_dnsmasq_hosts(
         }
         let hosts_path = data_dir.join("dnsmasq-hosts");
         let hosts_path_str = hosts_path.to_string_lossy().to_string();
-        let desired = match (domain, ip) {
-            (Some(domain), Some(ip)) => {
-                let domain = domain.trim().to_lowercase();
+        let desired = match ip {
+            Some(ip) if ip.trim().parse::<Ipv4Addr>().is_ok() => {
                 let ip = ip.trim();
-                if domain.is_empty() || ip.parse::<Ipv4Addr>().is_err() {
-                    String::new()
-                } else {
-                    format!("{ip} {domain}\n")
+                let mut lines = String::new();
+                for domain in domains {
+                    let domain = domain.trim().to_lowercase();
+                    if !domain.is_empty() {
+                        lines.push_str(&format!("{ip} {domain}
+"));
+                    }
                 }
+                lines
             }
             _ => String::new(),
         };
@@ -714,5 +727,5 @@ pub async fn shutdown(ctx: &Arc<RouterContext>) {
         (status.local_ip.clone(), status.lan_if.clone())
     };
     cleanup_firewall(&local_ip, &lan_if).await;
-    let _ = sync_dnsmasq_hosts(&ctx.data_dir, None, None).await;
+    let _ = sync_dnsmasq_hosts(&ctx.data_dir, &[], None).await;
 }

@@ -10,6 +10,7 @@ import Button from '@/components/ui/Button.vue'
 import Switch from '@/components/ui/Switch.vue'
 
 const props = defineProps({ s: { type: Object, required: true } })
+const routerMode = !!window.__WPC_ROUTER__
 const statusQuery = useStatusQuery()
 
 const sysProxy = ref(!!props.s.systemProxy?.enabled)
@@ -159,7 +160,11 @@ async function setChannel(channel, enabled) {
         </div>
       </div>
 
-      <details class="rounded-lg border bg-muted/30 px-3 py-2">
+      <p v-if="routerMode" class="text-xs text-muted-foreground">
+        VLESS на роутере — канал Xray для VPN-шлюза. Его отключение останавливает VPN и прозрачный перехват LAN.
+      </p>
+
+      <details v-if="!routerMode" class="rounded-lg border bg-muted/30 px-3 py-2">
         <summary class="cursor-pointer text-sm font-medium">
           Основной канал для остальных доменов
         </summary>
@@ -190,7 +195,7 @@ async function setChannel(channel, enabled) {
         </div>
       </details>
 
-      <div class="flex items-center justify-between rounded-lg border bg-muted/30 px-3 py-2">
+      <div v-if="!routerMode" class="flex items-center justify-between rounded-lg border bg-muted/30 px-3 py-2">
         <div>
           <div class="text-sm font-medium">Системный прокси</div>
           <div class="text-xs text-muted-foreground">

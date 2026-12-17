@@ -7,6 +7,7 @@ import Button from '@/components/ui/Button.vue'
 import Badge from '@/components/ui/Badge.vue'
 
 const props = defineProps({ s: { type: Object, required: true } })
+const routerMode = !!window.__WPC_ROUTER__
 
 const downloads = computed(() => Object.entries(props.s.engineDownloads || {}))
 const downloading = computed(() =>
@@ -66,7 +67,7 @@ async function trustCerts() {
         <Badge :variant="s.vlessConfigured ? 'success' : 'secondary'">
           {{ s.vlessConfigured ? 'VLESS настроен' : 'VLESS не настроен' }}
         </Badge>
-        <Badge :variant="s.caTrusted ? 'success' : 'secondary'">
+        <Badge v-if="!routerMode" :variant="s.caTrusted ? 'success' : 'secondary'">
           {{ s.caTrusted ? 'CA доверенный' : 'CA не установлен' }}
         </Badge>
       </div>
@@ -79,7 +80,7 @@ async function trustCerts() {
           Откройте вкладку «Каналы» и добавьте WireGuard или VLESS-конфиг.
         </template>
         <template v-else>
-          Каналы настроены. Включите системный прокси в блоке каналов.
+          {{ routerMode ? 'Каналы настроены. Включите VPN в блоке подключения.' : 'Каналы настроены. Включите системный прокси в блоке каналов.' }}
         </template>
       </p>
 
@@ -107,7 +108,7 @@ async function trustCerts() {
           Скачать движки
         </Button>
         <Button
-          v-if="!s.caTrusted"
+          v-if="!s.caTrusted && !routerMode"
           size="sm"
           variant="outline"
           :loading="certBusy"

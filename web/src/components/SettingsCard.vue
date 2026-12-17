@@ -9,6 +9,7 @@ import Switch from '@/components/ui/Switch.vue'
 import PluginSetupDialog from '@/components/PluginSetupDialog.vue'
 
 const props = defineProps({ s: { type: Object, required: true } })
+const routerMode = !!window.__WPC_ROUTER__
 
 const setupOpen = ref(false)
 const localDomains = computed(() => !!props.s.plugins?.localDomains)
@@ -183,12 +184,12 @@ async function toggleAutoAdd(value) {
         <div class="min-w-0">
           <span class="text-sm font-medium">Локальные домены</span>
           <p class="mt-1 text-xs text-muted-foreground">
-            HTTPS-домены, локальный CA и hosts. Настройки — во вкладке «Локальные домены».
+            {{ routerMode ? 'LAN-домены и страница Telegram (tg.lan) по HTTP. Настройки — во вкладке «Локальные домены».' : 'HTTPS-домены, локальный CA и hosts. Настройки — во вкладке «Локальные домены».' }}
           </p>
         </div>
         <Switch
           :model-value="localDomains"
-          :disabled="disableLoading"
+          :disabled="routerMode || disableLoading"
           @update:model-value="toggleLocalDomains"
         />
       </div>

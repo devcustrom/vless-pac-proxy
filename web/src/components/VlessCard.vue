@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { Field, Form, getInput, reset, setInput, useForm } from '@formisch/vue'
 import {
   Activity,
@@ -11,7 +11,7 @@ import {
   Zap,
 } from 'lucide-vue-next'
 import { RouterLink } from 'vue-router'
-import { api, notify } from '@/lib/store'
+import { api, notify, post } from '@/lib/store'
 import { useActionMutation, useXrayConfigsQuery } from '@/lib/queries'
 import { xrayConfigSchema } from '@/lib/validators'
 import Card from '@/components/ui/Card.vue'
@@ -22,6 +22,7 @@ import Input from '@/components/ui/Input.vue'
 import Label from '@/components/ui/Label.vue'
 import OverflowMenu from '@/components/ui/OverflowMenu.vue'
 import Textarea from '@/components/ui/Textarea.vue'
+import Switch from '@/components/ui/Switch.vue'
 
 const props = defineProps({ s: { type: Object, required: true } })
 
@@ -31,6 +32,26 @@ const loading = computed(() => query.isLoading.value)
 const loadError = computed(() => query.error.value?.message || '')
 const active = computed(() => configs.value.find((item) => item.active))
 const tests = reactive({})
+const xrayEnabled = ref(props.s.channels?.xray !== false)
+const channelBusy = ref(false)
+watch(
+  () => props.s.channels?.xray,
+  (value) => {
+    if (!channelBusy.value) xrayEnabled.value = value !== false
+  },
+)
+async function setChannel(enabled) {
+  xrayEnabled.value = enabled
+  channelBusy.value = true
+  try {
+    await post('/api/channels', { channel: 'xray', enabled })
+    notify(enabled ? 'Канал VLESS включён' : 'Канал VLESS выключен')
+  } catch {
+    xrayEnabled.value = !enabled
+  } finally {
+    channelBusy.value = false
+  }
+}
 const addOpen = ref(false)
 const usingSlug = ref('')
 const removingSlug = ref('')
@@ -187,16 +208,27 @@ async function testAll() {
         <Badge :variant="s.vlessConfigured ? 'success' : 'secondary'">
           {{ s.vlessConfigured ? 'настроен' : 'не настроен' }}
         </Badge>
+        <Badge :variant="xrayEnabled ? 'success' : 'outline'">
+          {{ xrayEnabled ? (s.xrayRunning ? 'канал включён' : 'ожидает запуск') : 'канал выключен' }}
+        </Badge>
         <span class="text-muted-foreground">
           активный: {{ active?.name || '—' }}
           <template v-if="active">
             · {{ protocolLabel(active.protocol) }} {{ active.address }}:{{ active.port }}
           </template>
         </span>
+        <div class="ml-auto flex items-center gap-2">
+          <span class="text-xs text-muted-foreground">Канал</span>
+          <Switch
+            data-testid="xray-channel"
+            :model-value="xrayEnabled"
+            :disabled="channelBusy"
+            @update:model-value="setChannel"
+          />
+        </div>
         <Button
           size="sm"
           variant="outline"
-          class="ml-auto"
           :loading="testingAll"
           :disabled="testingAll || !configs.length"
           @click="testAll"

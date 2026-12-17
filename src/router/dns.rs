@@ -11,7 +11,7 @@ pub const DNS_PORT: u16 = 15353;
 
 #[derive(Debug, Clone, Default)]
 pub struct DnsConfig {
-    pub local_domain: Option<String>,
+    pub local_domains: Vec<String>,
     pub local_ip: Option<Ipv4Addr>,
 }
 
@@ -90,8 +90,12 @@ impl DnsServer {
         }
         if let Some((name, qtype, question_end)) = parse_question(query) {
             let cfg = self.config.read().await.clone();
-            if let (Some(local_domain), Some(local_ip)) = (cfg.local_domain, cfg.local_ip) {
-                if name.eq_ignore_ascii_case(&local_domain) && !local_domain.is_empty() {
+            if let Some(local_ip) = cfg.local_ip {
+                if cfg
+                    .local_domains
+                    .iter()
+                    .any(|domain| !domain.is_empty() && name.eq_ignore_ascii_case(domain))
+                {
                     return Ok(local_response(query, qtype, question_end, local_ip));
                 }
             }

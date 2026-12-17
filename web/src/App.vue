@@ -49,18 +49,19 @@ watch(
 const tabs = computed(() => {
   const data = s.value
   const plugins = data?.plugins || {}
-  const items = [
-    { label: 'Обзор', to: '/overview' },
-  ]
-  if (routerMode) items.push({ label: 'Роутер', to: '/router' })
+  const items = [{ label: 'Обзор', to: '/overview' }]
   items.push(
     { label: 'Каналы', to: '/channels' },
     { label: 'Сайты', to: '/sites' },
     { label: 'Маршрутизация', to: '/routing' },
   )
   if (plugins.telegram) items.push({ label: 'Telegram', to: '/telegram' })
-  if (plugins.zapret && data?.zapret?.supported) items.push({ label: 'Обход DPI', to: '/dpi' })
-  if (plugins.localDomains) items.push({ label: 'Локальные домены', to: '/domains/local' })
+  if (routerMode || (plugins.zapret && data?.zapret?.supported)) {
+    items.push({ label: 'Обход DPI', to: '/dpi' })
+  }
+  if (routerMode || plugins.localDomains) {
+    items.push({ label: 'Локальные домены', to: '/domains/local' })
+  }
   items.push({ label: 'Настройки', to: '/settings' })
   return items.map((item) => ({
     ...item,
@@ -159,6 +160,7 @@ function onVisibilityChange() {
 function routeAllowed(value) {
   const plugin = value.meta?.plugin
   if (!plugin) return true
+  if (routerMode) return true
   if (plugin === 'zapret') {
     return !!s.value?.plugins?.zapret && s.value?.zapret?.supported !== false
   }
@@ -190,7 +192,7 @@ onUnmounted(() => {
         <div class="min-w-0">
           <h1 class="text-lg font-semibold leading-tight">{{ routerMode ? 'wireproxy-router' : 'wireproxy-control' }}</h1>
           <p class="text-xs text-muted-foreground">
-            {{ simpleMode ? 'Простое подключение к VPN' : 'WireGuard + Xray · умная маршрутизация по доменам' }}
+            {{ simpleMode ? 'Простое подключение к VPN' : routerMode ? 'NanoPi · LAN-шлюз · Xray + ByeDPI' : 'WireGuard + Xray · умная маршрутизация по доменам' }}
           </p>
         </div>
         <div class="ml-auto flex flex-wrap items-center gap-2">

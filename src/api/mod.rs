@@ -100,7 +100,7 @@ pub async fn start_services(state: Arc<AppState>) {
     if !test_mode {
         crate::systemproxy::spawn_restore(state.clone());
     }
-    if state.settings_snapshot().local_domains_enabled {
+    if state.settings_snapshot().local_domains_enabled && !crate::router::is_active() {
         crate::net::local_proxy::preflight_ports(&state).await;
         crate::net::local_proxy::start(&state);
     }
@@ -262,7 +262,7 @@ async fn quit(State(st): State<Arc<AppState>>) -> Json<Value> {
 async fn plugins_get(State(st): State<Arc<AppState>>) -> Json<Value> {
     let settings = st.settings_snapshot();
     Json(json!({
-        "localDomains": settings.local_domains_enabled,
+        "localDomains": settings.local_domains_enabled || crate::router::is_active(),
         "telegram": settings.telegram_enabled,
         "zapret": settings.zapret_enabled && crate::zapret::supported(),
     }))
@@ -397,6 +397,11 @@ async fn plugins_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
             Json(json!({ "error": "нужно localDomains или telegram: true|false" })),
         )
             .into_response();
+    }
+    if crate::router::is_active() {
+        // В router-режиме локальные домены — встроенная LAN-функция, отдельный
+        // desktop-плагин с HTTPS/CA на 127.0.0.1 не запускается.
+        return Json(json!({ "ok": true, "localDomains": true })).into_response();
     }
     let Some(enabled) = body.get("localDomains").and_then(|value| value.as_bool()) else {
         return (
@@ -1687,6 +1692,13 @@ async fn engines_ensure(State(st): State<Arc<AppState>>) -> Response {
 }
 
 async fn trust_certs_handler(State(st): State<Arc<AppState>>) -> Response {
+    if crate::router::is_active() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "В router-режиме локальные домены работают по HTTP без установки CA" })),
+        )
+            .into_response();
+    }
     match crate::local_tls::trust_certs(&st.dir) {
         Ok(()) => {
             let script = st.dir.join(crate::local_tls::trust_script_name());
@@ -2003,7 +2015,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "simpleUi": settings.simple_ui,
         "simple": crate::simple::status(&st),
         "plugins": {
-            "localDomains": settings.local_domains_enabled,
+            "localDomains": settings.local_domains_enabled || crate::router::is_active(),
             "telegram": settings.telegram_enabled,
             "zapret": settings.zapret_enabled && crate::zapret::supported(),
         },
@@ -2677,6 +2689,11 @@ async fn channels(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> R
         } else {
             engine.stop();
         }
+        if crate::router::is_active() && channel == "xray" && !target {
+            if let Err(error) = crate::router::force_mode_off() {
+                wlog!("router: не удалось выключить шлюз — {error:#}");
+            }
+        }
         wlog!(
             "канал {channel}: {}",
             if target {
@@ -2802,6 +2819,13 @@ async fn local_domains_post(State(st): State<Arc<AppState>>, Json(body): Json<Va
         )
             .into_response();
     };
+    if crate::router::is_active() && domain.ends_with(".localhost") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "В router-режиме *.localhost резолвится в петлю устройства — используйте домен вида panel.lan" })),
+        )
+            .into_response();
+    }
     let mut list = read_local_domains(&st);
     match action {
         "add" => {
@@ -2838,7 +2862,11 @@ async fn local_domains_post(State(st): State<Arc<AppState>>, Json(body): Json<Va
     }
     match write_local_domains(&st, &list) {
         Ok(()) => {
-            reload_local_tls(&st).await;
+            if crate::router::is_active() {
+                crate::router::notify_apply();
+            } else {
+                reload_local_tls(&st).await;
+            }
             if crate::systemproxy::get_system_proxy()
                 .map(|state| state.enabled)
                 .unwrap_or(false)
@@ -2966,7 +2994,11 @@ async fn local_domains_probe(State(st): State<Arc<AppState>>, Json(body): Json<V
         )
             .into_response();
     };
-    let http_port = st.settings_snapshot().local_proxy_port;
+    let http_port = if crate::router::is_active() {
+        target.port
+    } else {
+        st.settings_snapshot().local_proxy_port
+    };
     let started = std::time::Instant::now();
     let status = probe_local_domain(&domain, http_port).await;
     let ms = started.elapsed().as_millis() as u64;
