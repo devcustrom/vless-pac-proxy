@@ -428,33 +428,7 @@ async fn strategies_refresh(State(st): State<Arc<AppState>>) -> Response {
         }
     };
     let mut file = ctx.file_snapshot();
-    let old = file.strategies.clone();
-    let mut merged = Vec::new();
-    for builtin in strategies::builtin_strategies() {
-        if builtin.id != "strategy-yt-new-fix" {
-            merged.push(
-                old.iter()
-                    .find(|s| s.id == builtin.id)
-                    .cloned()
-                    .unwrap_or(builtin),
-            );
-        }
-    }
-    for strategy in fetched {
-        let updated = if let Some(previous) = old.iter().find(|s| s.id == strategy.id) {
-            if previous.args == strategy.args {
-                strategy_with_results(strategy, previous)
-            } else {
-                strategy
-            }
-        } else {
-            strategy
-        };
-        merged.push(updated);
-    }
-    file.strategies = merged;
-    file.strategies_updated_at = unix_now();
-    file.normalize();
+    strategies::merge_fetched(&mut file, fetched, unix_now());
     if let Err(error) = ctx.save_file(&file) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,

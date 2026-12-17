@@ -142,6 +142,69 @@ pub fn strategy_name(state: &RouterFileState, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// Объединяет загруженный каталог Zaprett с текущим состоянием: встроенные
+/// light/aggressive остаются первыми, результаты проверок сохраняются для
+/// стратегий с теми же аргументами. Возвращает true, если список изменился.
+pub fn merge_fetched(
+    state: &mut RouterFileState,
+    fetched: Vec<Strategy>,
+    now: i64,
+) -> bool {
+    if fetched.is_empty() {
+        return false;
+    }
+    let old = state.strategies.clone();
+    let mut merged = Vec::new();
+    for builtin in builtin_strategies() {
+        if builtin.id == "strategy-yt-new-fix" {
+            continue;
+        }
+        merged.push(
+            old.iter()
+                .find(|s| s.id == builtin.id)
+                .cloned()
+                .unwrap_or(builtin),
+        );
+    }
+    for strategy in fetched {
+        let updated = if let Some(previous) = old.iter().find(|s| s.id == strategy.id) {
+            if previous.args == strategy.args {
+                Strategy {
+                    latency_ms: previous.latency_ms,
+                    available: previous.available,
+                    last_error: previous.last_error.clone(),
+                    checked_at: previous.checked_at,
+                    ..strategy
+                }
+            } else {
+                strategy
+            }
+        } else {
+            strategy
+        };
+        if !merged.iter().any(|s| s.id == updated.id) {
+            merged.push(updated);
+        }
+    }
+    state.strategies = merged;
+    state.strategies_updated_at = now;
+    state.normalize();
+    true
+}
+
+/// How long fetched Zaprett strategies stay fresh (same as Android).
+pub const CATALOG_TTL_SECS: i64 = 24 * 60 * 60;
+
+pub fn needs_refresh(state: &RouterFileState, now: i64) -> bool {
+    let has_remote = state
+        .strategies
+        .iter()
+        .any(|strategy| strategy.source != "builtin");
+    !has_remote
+        || state.strategies_updated_at <= 0
+        || now.saturating_sub(state.strategies_updated_at) >= CATALOG_TTL_SECS
+}
+
 pub async fn refresh_strategies() -> Result<Vec<Strategy>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))

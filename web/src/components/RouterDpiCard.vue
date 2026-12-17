@@ -80,6 +80,7 @@ function autoStrategy() {
           <Badge :variant="runtime.xrayRunning ? 'success' : 'secondary'">
             {{ runtime.xrayRunning ? 'Xray запущен' : 'Xray остановлен' }}
           </Badge>
+          <Badge variant="outline">стратегий: {{ strategies.length }}</Badge>
         </div>
 
         <div class="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-3">

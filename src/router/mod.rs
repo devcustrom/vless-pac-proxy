@@ -584,6 +584,43 @@ pub async fn run() -> Result<()> {
     }
     crate::api::start_services(st.clone()).await;
 
+    // Каталог стратегий ByeDPI обновляется сам (как на Android): при первом
+    // запуске/старше суток подтягиваем Zaprett, чтобы во вкладке «Обход DPI»
+    // были все стратегии, а не только три встроенные.
+    {
+        let ctx_catalog = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                let file = ctx_catalog.file_snapshot();
+                if strategies::needs_refresh(&file, state::unix_now()) {
+                    match strategies::refresh_strategies().await {
+                        Ok(fetched) => {
+                            let count = fetched.len();
+                            let mut next = ctx_catalog.file_snapshot();
+                            if strategies::merge_fetched(&mut next, fetched, state::unix_now()) {
+                                match ctx_catalog.save_file(&next) {
+                                    Ok(()) => {
+                                        crate::logging::log(format!(
+                                            "router: каталог стратегий обновлён из Zaprett ({count})"
+                                        ));
+                                        ctx_catalog.wake.notify_one();
+                                    }
+                                    Err(error) => crate::logging::log(format!(
+                                        "router: не удалось сохранить стратегии — {error:#}"
+                                    )),
+                                }
+                            }
+                        }
+                        Err(error) => crate::logging::log(format!(
+                            "router: каталог стратегий Zaprett не загружен — {error:#}"
+                        )),
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+            }
+        });
+    }
+
     // Панель: полный desktop API + router-маршруты + токен-авторизация.
     let panel_listener = tokio::net::TcpListener::bind(("0.0.0.0", panel_port))
         .await
