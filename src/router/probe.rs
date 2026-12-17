@@ -40,14 +40,30 @@ pub async fn probe_domain(
         };
     }
 
-    // 1) Уже запущенный ciadpi (глобальная/выбранная стратегия).
-    if let Some(port) = ctx.byedpi_port() {
+    // 1) Уже запущенный ciadpi нужной стратегии (per-domain пул портов).
+    let preferred_id = preferred
+        .map(str::to_string)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| file.settings.dpi_strategy.clone());
+    let ports = ctx.byedpi_ports();
+    let active_strategy = if ports.contains_key(&preferred_id) {
+        preferred_id.clone()
+    } else if ports.contains_key(&file.settings.dpi_strategy) {
+        file.settings.dpi_strategy.clone()
+    } else {
+        ports
+            .keys()
+            .min()
+            .cloned()
+            .unwrap_or_else(|| preferred_id.clone())
+    };
+    if let Some(port) = ports.get(&active_strategy).copied() {
         let proxy = format!("socks5h://127.0.0.1:{port}");
         let outcome = crate::probe_util::fetch_probe(url, expect, Some(&proxy)).await;
         if outcome.ok {
             return DpiDomainProbe {
                 ok: true,
-                strategy: Some(file.settings.dpi_strategy.clone()),
+                strategy: Some(active_strategy),
                 error: None,
             };
         }
@@ -139,5 +155,5 @@ pub fn router_dpi_available(data_dir: &std::path::Path) -> bool {
     };
     ctx.data_dir == data_dir
         && ctx.file_snapshot().settings.dpi_enabled
-        && ctx.byedpi_port().is_some()
+        && !ctx.byedpi_ports().is_empty()
 }

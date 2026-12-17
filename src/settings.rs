@@ -52,24 +52,11 @@ pub struct Settings {
     pub telegram_verbose: bool,
     #[serde(rename = "telegramAutoUpdate", default = "default_true")]
     pub telegram_auto_update: bool,
-    #[serde(rename = "zapretEnabled", default)]
-    pub zapret_enabled: bool,
-    #[serde(rename = "zapretPreset", default = "default_zapret_preset")]
-    pub zapret_preset: String,
-    #[serde(rename = "zapretPresets", default)]
-    pub zapret_presets: Vec<String>,
-    /// URL index.json внешнего каталога стратегий Zaprett.
-    #[serde(rename = "zapretCatalogUrl", default = "default_catalog_url")]
-    pub zapret_catalog_url: String,
-    /// Выбранные hostlist'ы из каталога для подстановки `${hostlists}`.
-    #[serde(rename = "zapretCatalogLists", default)]
-    pub zapret_catalog_lists: Vec<String>,
-    /// Выбранные ipset'ы из каталога для подстановки `${ipsets}`.
-    #[serde(rename = "zapretCatalogIpsets", default)]
-    pub zapret_catalog_ipsets: Vec<String>,
-    /// Активная стратегия каталога (id), если служба запущена с неё.
-    #[serde(rename = "zapretCatalogStrategy", default)]
-    pub zapret_catalog_strategy: String,
+    /// Глобальный выключатель DPI-обхода на desktop (ciadpi-адаптер).
+    #[serde(rename = "dpiEnabled", default)]
+    pub dpi_enabled: bool,
+    #[serde(rename = "dpiStrategy", default = "default_dpi_strategy")]
+    pub dpi_strategy: String,
     #[serde(rename = "directFirst", default = "default_true")]
     pub direct_first: bool,
     /// Фоновая проверка новых доменов из «Недавних сайтов».
@@ -87,19 +74,9 @@ pub struct Settings {
     /// приложение включает его снова, когда умный прокси готов.
     #[serde(rename = "systemProxyEnabled", default)]
     pub system_proxy_enabled: bool,
-    /// Домены, для которых подбирается и проверяется стратегия обхода DPI.
-    #[serde(rename = "zapretDomains", default = "default_zapret_domains")]
-    pub zapret_domains: Vec<String>,
-    /// Хэш списка доменов, для которого успешно собрана стратегия.
-    #[serde(rename = "zapretStrategyStamp", default)]
-    pub zapret_strategy_stamp: String,
     /// Постоянный идентификатор устройства для подписок (заголовок x-hwid).
     #[serde(rename = "hwid", default)]
     pub hwid: String,
-}
-
-fn default_zapret_domains() -> Vec<String> {
-    vec!["www.youtube.com".to_string(), "discord.com".to_string()]
 }
 
 fn default_vpn() -> String {
@@ -126,14 +103,9 @@ fn default_telegram_port() -> u16 {
 fn default_telegram_order() -> String {
     "auto".to_string()
 }
-fn default_zapret_preset() -> String {
-    "general.bat".to_string()
+fn default_dpi_strategy() -> String {
+    "strategy-default".to_string()
 }
-pub fn default_catalog_url() -> String {
-    "https://raw.githubusercontent.com/CherretGit/zaprett-repo/refs/heads/main/index.json"
-        .to_string()
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -159,20 +131,13 @@ impl Default for Settings {
             telegram_h2: false,
             telegram_verbose: false,
             telegram_auto_update: true,
-            zapret_enabled: false,
-            zapret_preset: default_zapret_preset(),
-            zapret_presets: Vec::new(),
-            zapret_catalog_url: default_catalog_url(),
-            zapret_catalog_lists: Vec::new(),
-            zapret_catalog_ipsets: Vec::new(),
-            zapret_catalog_strategy: String::new(),
+            dpi_enabled: false,
+            dpi_strategy: default_dpi_strategy(),
             direct_first: true,
             auto_check_sites: true,
             auto_add_unavailable: true,
             auto_direct_private: false,
             system_proxy_enabled: false,
-            zapret_domains: default_zapret_domains(),
-            zapret_strategy_stamp: String::new(),
             hwid: String::new(),
         }
     }
@@ -286,20 +251,13 @@ mod tests {
             telegram_h2: false,
             telegram_verbose: false,
             telegram_auto_update: true,
-            zapret_enabled: false,
-            zapret_preset: default_zapret_preset(),
-            zapret_presets: Vec::new(),
-            zapret_catalog_url: default_catalog_url(),
-            zapret_catalog_lists: Vec::new(),
-            zapret_catalog_ipsets: Vec::new(),
-            zapret_catalog_strategy: String::new(),
+            dpi_enabled: false,
+            dpi_strategy: default_dpi_strategy(),
             direct_first: true,
             auto_check_sites: true,
             auto_add_unavailable: true,
             auto_direct_private: false,
             system_proxy_enabled: false,
-            zapret_domains: default_zapret_domains(),
-            zapret_strategy_stamp: String::new(),
             hwid: "test-hwid-0123456789".to_string(),
         };
         let json = serde_json::to_string(&s).unwrap();

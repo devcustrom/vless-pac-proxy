@@ -1,8 +1,9 @@
 //! Прозрачный Xray-конфиг router-режима. Строится поверх активного
 //! desktop-профиля (pins, chain, outbound) и единых доменных решений
 //! `route_plan`: прямые правила формируются из override/direct_state, а не из
-//! захардкоженных сервисов.
-use std::collections::{BTreeSet, HashMap};
+//! захардкоженных сервисов. Для каждой DPI-стратегии создаётся отдельный
+//! outbound на свой локальный ciadpi-порт (per-domain пул стратегий).
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 
@@ -24,9 +25,32 @@ const PRIVATE_IPS: &[&str] = &[
 ];
 
 const DIRECT_TAG: &str = "direct";
-const BYEDPI_TAG: &str = "byedpi";
 const DNS_TAG: &str = "dns-out";
 const BLOCK_TAG: &str = "block";
+
+pub fn byedpi_tag(strategy_id: &str) -> String {
+    let clean: String = strategy_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "byedpi-default".into()
+    } else {
+        format!("byedpi-{clean}")
+    }
+}
+
+fn is_byedpi_tag(tag: &str) -> bool {
+    tag == "byedpi" || tag.starts_with("byedpi-")
+}
 
 fn direct_outbound() -> Value {
     json!({
@@ -36,9 +60,9 @@ fn direct_outbound() -> Value {
     })
 }
 
-fn byedpi_outbound(port: u16) -> Value {
+fn byedpi_outbound(tag: &str, port: u16) -> Value {
     json!({
-        "tag": BYEDPI_TAG,
+        "tag": tag,
         "protocol": "socks",
         "settings": {
             "servers": [{ "address": "127.0.0.1", "port": port }]
@@ -135,15 +159,41 @@ fn route_snapshot(store: &Store) -> (DomainSets, HashMap<String, DomainState>) {
     (sets, states)
 }
 
+fn pick_strategy(
+    resolved_strategy: Option<&str>,
+    dpi_ports: &HashMap<String, u16>,
+    global_strategy: &str,
+) -> String {
+    if let Some(explicit) = resolved_strategy.map(str::trim).filter(|s| !s.is_empty()) {
+        if dpi_ports.contains_key(explicit) {
+            return explicit.to_string();
+        }
+    }
+    if dpi_ports.contains_key(global_strategy) {
+        return global_strategy.to_string();
+    }
+    dpi_ports
+        .keys()
+        .min()
+        .cloned()
+        .unwrap_or_else(|| global_strategy.to_string())
+}
+
 /// Собирает доменные правила Xray из route_plan. Домены с auto и доступным
-/// direct не получают правила (дефолт Xray — direct). Явные override и
-/// помеченные «напрямую не открывается» получают правило выбранного способа.
+/// direct не получают правила (дефолт Xray — direct). DPI-домены группируются
+/// по выбранной/сохранённой стратегии.
 fn build_domain_rules(
     sets: &DomainSets,
     states: &HashMap<String, DomainState>,
     availability: MethodAvailability,
     vpn_tag: Option<&str>,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
+    dpi_ports: &HashMap<String, u16>,
+    global_strategy: &str,
+) -> (
+    Vec<String>,
+    BTreeMap<String, Vec<String>>,
+    Vec<String>,
+) {
     let mut all: BTreeSet<String> = BTreeSet::new();
     for list in [&sets.extra, &sets.direct, &sets.vpn_only, &sets.dpi] {
         for domain in list {
@@ -160,7 +210,7 @@ fn build_domain_rules(
         }
     }
     let mut direct_rules = Vec::new();
-    let mut dpi_rules = Vec::new();
+    let mut dpi_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut vpn_rules = Vec::new();
     for domain in all {
         let resolved = resolve_route(&domain, sets, states, availability);
@@ -177,9 +227,14 @@ fn build_domain_rules(
                 }
             }
             RouteMethod::Dpi => {
-                if availability.dpi {
+                if availability.dpi && !dpi_ports.is_empty() {
                     if let Some(rule) = normalize_rule(&domain) {
-                        dpi_rules.push(rule);
+                        let strategy = pick_strategy(
+                            resolved.dpi_strategy.as_deref(),
+                            dpi_ports,
+                            global_strategy,
+                        );
+                        dpi_groups.entry(strategy).or_default().push(rule);
                     }
                 }
             }
@@ -192,14 +247,15 @@ fn build_domain_rules(
             }
         }
     }
-    (direct_rules, dpi_rules, vpn_rules)
+    (direct_rules, dpi_groups, vpn_rules)
 }
 
 fn apply_router_rules(
     store: &Store,
     config: &mut Value,
     availability: MethodAvailability,
-    byedpi_port: Option<u16>,
+    dpi_ports: &HashMap<String, u16>,
+    global_strategy: &str,
 ) {
     let (sets, states) = route_snapshot(store);
 
@@ -227,20 +283,27 @@ fn apply_router_rules(
     }
     outbounds.retain(|item| {
         let tag = item.get("tag").and_then(Value::as_str).unwrap_or("");
-        !matches!(tag, DIRECT_TAG | BYEDPI_TAG | DNS_TAG | BLOCK_TAG)
+        tag != DIRECT_TAG && tag != DNS_TAG && tag != BLOCK_TAG && !is_byedpi_tag(tag)
     });
     outbounds.push(direct_outbound());
-    if availability.dpi {
-        if let Some(port) = byedpi_port {
-            outbounds.push(byedpi_outbound(port));
+    if availability.dpi && !dpi_ports.is_empty() {
+        let sorted: BTreeMap<&String, &u16> = dpi_ports.iter().collect();
+        for (strategy, port) in sorted {
+            outbounds.push(byedpi_outbound(&byedpi_tag(strategy), *port));
         }
     }
     outbounds.push(json!({ "tag": DNS_TAG, "protocol": "dns" }));
     outbounds.push(json!({ "tag": BLOCK_TAG, "protocol": "blackhole" }));
     config["outbounds"] = json!(outbounds);
 
-    let (direct_rules, dpi_rules, vpn_rules) =
-        build_domain_rules(&sets, &states, availability, vpn_tag.as_deref());
+    let (direct_rules, dpi_groups, vpn_rules) = build_domain_rules(
+        &sets,
+        &states,
+        availability,
+        vpn_tag.as_deref(),
+        dpi_ports,
+        global_strategy,
+    );
 
     let mut rules = vec![
         json!({ "type": "field", "port": 53, "outboundTag": DNS_TAG }),
@@ -255,13 +318,18 @@ fn apply_router_rules(
             "outboundTag": DIRECT_TAG
         }));
     }
-    if !dpi_rules.is_empty() && availability.dpi {
-        rules.push(json!({
-            "type": "field",
-            "network": "tcp",
-            "domain": dpi_rules,
-            "outboundTag": BYEDPI_TAG
-        }));
+    if availability.dpi {
+        for (strategy, domains) in &dpi_groups {
+            if domains.is_empty() {
+                continue;
+            }
+            rules.push(json!({
+                "type": "field",
+                "network": "tcp",
+                "domain": domains,
+                "outboundTag": byedpi_tag(strategy)
+            }));
+        }
     }
     if !vpn_rules.is_empty() && availability.vpn {
         if let Some(tag) = vpn_tag.as_deref() {
@@ -291,7 +359,6 @@ fn apply_router_rules(
         .unwrap_or_default();
     rules.extend(existing_rules);
     routing["rules"] = json!(rules);
-    // Старые leastPing-балансировщики больше не используются.
     if let Some(map) = routing.as_object_mut() {
         map.remove("balancers");
     }
@@ -320,7 +387,8 @@ pub fn augment_config(store: &Store, config: &mut Value) {
         return;
     }
     let settings = &file.settings;
-    let dpi_available = settings.dpi_enabled && ctx.byedpi_port().is_some();
+    let dpi_ports = ctx.byedpi_ports();
+    let dpi_available = settings.dpi_enabled && !dpi_ports.is_empty();
     let vpn_available = settings.vpn_enabled()
         && config
             .get("outbounds")
@@ -334,7 +402,8 @@ pub fn augment_config(store: &Store, config: &mut Value) {
             vpn: vpn_available,
             dpi: dpi_available,
         },
-        dpi_available.then(|| ctx.byedpi_port()).flatten(),
+        &dpi_ports,
+        &settings.dpi_strategy,
     );
 }
 
@@ -343,8 +412,8 @@ pub fn augment_config(store: &Store, config: &mut Value) {
 /// отсутствии рабочих VPN-конфигов.
 pub fn build_direct_config(
     store: &Store,
-    byedpi_port: Option<u16>,
-    dpi_available: bool,
+    dpi_ports: &HashMap<String, u16>,
+    global_strategy: &str,
 ) -> Value {
     let mut config = json!({
         "log": { "loglevel": "warning" },
@@ -352,15 +421,15 @@ pub fn build_direct_config(
         "inbounds": transparent_inbounds(),
         "outbounds": [direct_outbound()]
     });
-    let port = dpi_available.then_some(byedpi_port).flatten();
     apply_router_rules(
         store,
         &mut config,
         MethodAvailability {
             vpn: false,
-            dpi: dpi_available && port.is_some(),
+            dpi: !dpi_ports.is_empty(),
         },
-        port,
+        dpi_ports,
+        global_strategy,
     );
     config
 }
@@ -369,8 +438,8 @@ pub fn build_direct_config(
 /// (SOCKS5 25344), router-правила добавляются тем же augment-слоем.
 pub fn build_wireproxy_vpn_config(
     store: &Store,
-    _settings: &crate::router::state::RouterSettings,
-    byedpi_port: Option<u16>,
+    settings: &crate::router::state::RouterSettings,
+    dpi_ports: &HashMap<String, u16>,
 ) -> Value {
     let mut config = json!({
         "log": { "loglevel": "warning" },
@@ -387,12 +456,7 @@ pub fn build_wireproxy_vpn_config(
             }
         }]
     });
-    let Some(ctx) = crate::router::context() else {
-        return config;
-    };
-    let file = ctx.file_snapshot();
-    let settings = &file.settings;
-    let dpi_available = settings.dpi_enabled && byedpi_port.is_some();
+    let dpi_available = settings.dpi_enabled && !dpi_ports.is_empty();
     apply_router_rules(
         store,
         &mut config,
@@ -400,7 +464,8 @@ pub fn build_wireproxy_vpn_config(
             vpn: settings.vpn_enabled(),
             dpi: dpi_available,
         },
-        dpi_available.then_some(byedpi_port).flatten(),
+        dpi_ports,
+        &settings.dpi_strategy,
     );
     config
 }
@@ -419,6 +484,10 @@ mod tests {
         }
     }
 
+    fn ports(strategy: &str) -> HashMap<String, u16> {
+        HashMap::from([(strategy.to_string(), 11081)])
+    }
+
     #[test]
     fn domain_rules_follow_route_plan_without_hardcoded_services() {
         let sets = test_sets();
@@ -435,14 +504,68 @@ mod tests {
             vpn: true,
             dpi: true,
         };
-        let (direct, dpi, vpn) = build_domain_rules(&sets, &states, both, Some("vpn-out"));
+        let dpi_ports = ports("strategy-default");
+        let (direct, dpi, vpn) = build_domain_rules(
+            &sets,
+            &states,
+            both,
+            Some("vpn-out"),
+            &dpi_ports,
+            "strategy-default",
+        );
         assert!(direct.iter().any(|r| r == "domain:direct.test"));
         assert!(!direct.iter().any(|r| r == "domain:broken.test"));
-        assert!(dpi.iter().any(|r| r == "domain:dpi.test"));
-        assert!(dpi.iter().any(|r| r == "domain:broken.test"));
+        let dpi_rules: Vec<&String> = dpi.values().flatten().collect();
+        assert!(dpi_rules.iter().any(|r| *r == "domain:dpi.test"));
+        assert!(dpi_rules.iter().any(|r| *r == "domain:broken.test"));
         assert!(vpn.iter().any(|r| r == "domain:vpn.test"));
         let joined = format!("{direct:?}{dpi:?}{vpn:?}").to_lowercase();
         assert!(!joined.contains("youtube"));
+    }
+
+    #[test]
+    fn dpi_rules_are_grouped_by_saved_strategy() {
+        let sets = DomainSets {
+            dpi: vec!["one.test".into(), "two.test".into()],
+            ..DomainSets::default()
+        };
+        let mut states = HashMap::new();
+        states.insert(
+            "one.test".into(),
+            DomainState {
+                domain: "one.test".into(),
+                direct_broken: true,
+                dpi_strategy: Some("strategy-one".into()),
+                ..DomainState::default()
+            },
+        );
+        states.insert(
+            "two.test".into(),
+            DomainState {
+                domain: "two.test".into(),
+                direct_broken: true,
+                dpi_strategy: Some("strategy-two".into()),
+                ..DomainState::default()
+            },
+        );
+        let dpi_ports = HashMap::from([
+            ("strategy-default".to_string(), 11081),
+            ("strategy-one".to_string(), 11082),
+            ("strategy-two".to_string(), 11083),
+        ]);
+        let (_, dpi, _) = build_domain_rules(
+            &sets,
+            &states,
+            MethodAvailability {
+                vpn: true,
+                dpi: true,
+            },
+            Some("vpn-out"),
+            &dpi_ports,
+            "strategy-default",
+        );
+        assert!(dpi["strategy-one"].contains(&"domain:one.test".to_string()));
+        assert!(dpi["strategy-two"].contains(&"domain:two.test".to_string()));
     }
 
     #[test]
@@ -461,6 +584,7 @@ mod tests {
                 ..DomainState::default()
             },
         );
+        let dpi_ports = ports("strategy-default");
         let (_, dpi, vpn) = build_domain_rules(
             &sets,
             &states,
@@ -469,6 +593,8 @@ mod tests {
                 dpi: true,
             },
             Some("vpn-out"),
+            &dpi_ports,
+            "strategy-default",
         );
         assert!(dpi.is_empty());
         assert!(vpn.iter().any(|r| r == "domain:broken-dpi.test"));
@@ -481,6 +607,7 @@ mod tests {
             ..DomainSets::default()
         };
         let states = HashMap::new();
+        let dpi_ports = ports("strategy-default");
         let (direct, dpi, vpn) = build_domain_rules(
             &sets,
             &states,
@@ -489,9 +616,13 @@ mod tests {
                 dpi: true,
             },
             None,
+            &dpi_ports,
+            "strategy-default",
         );
         assert!(direct.is_empty());
-        assert!(dpi.iter().any(|r| r == "domain:onlydpi.test"));
+        assert!(dpi["strategy-default"]
+            .iter()
+            .any(|r| r == "domain:onlydpi.test"));
         assert!(vpn.is_empty());
         let mut cfg = json!({ "outbounds": [direct_outbound()] });
         cfg["inbounds"] = transparent_inbounds();

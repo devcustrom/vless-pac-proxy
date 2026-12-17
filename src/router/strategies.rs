@@ -9,20 +9,65 @@ use serde_json::Value;
 use crate::router::engines::ensure_ciadpi;
 use crate::router::state::{random_hex, RouterFileState, Strategy};
 
-pub const YT_NEW_FIX: &str =
-    "-d1 -s1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1";
-
 const INDEX_URL: &str =
     "https://raw.githubusercontent.com/CherretGit/zaprett-repo/refs/heads/main/index.json";
 const STRATEGY_BASE: &str =
     "https://raw.githubusercontent.com/CherretGit/zaprett-repo/refs/heads/main/files/strategies/byedpi/";
 
+/// Базовая generic-стратегия (без привязки к сервису).
+pub const DEFAULT_STRATEGY_ARGS: &str = "-o 2 --auto=t,r,a,s -d 2";
+
+pub fn standalone_strategies() -> Vec<Strategy> {
+    let now = crate::router::state::unix_now();
+    vec![
+        Strategy {
+            id: "strategy-default".into(),
+            name: "strategy-default".into(),
+            args: DEFAULT_STRATEGY_ARGS.into(),
+            source: "builtin".into(),
+            latency_ms: None,
+            available: None,
+            last_error: None,
+            checked_at: now,
+        },
+        Strategy {
+            id: "light".into(),
+            name: "Лёгкая (disorder 1)".into(),
+            args: "--disorder 1".into(),
+            source: "builtin".into(),
+            latency_ms: None,
+            available: None,
+            last_error: None,
+            checked_at: now,
+        },
+        Strategy {
+            id: "aggressive".into(),
+            name: "Агрессивная".into(),
+            args: "--split 1+s --disorder 3+s --auto=torst".into(),
+            source: "builtin".into(),
+            latency_ms: None,
+            available: None,
+            last_error: None,
+            checked_at: now,
+        },
+    ]
+}
+
+pub fn standalone_args(id: &str) -> Vec<String> {
+    for item in standalone_strategies() {
+        if item.id == id {
+            return parse_args(&item.args);
+        }
+    }
+    parse_args(DEFAULT_STRATEGY_ARGS)
+}
+
 pub fn builtin_strategies() -> Vec<Strategy> {
     vec![
         Strategy {
-            id: "strategy-yt-new-fix".into(),
-            name: "strategy-yt-new-fix".into(),
-            args: YT_NEW_FIX.into(),
+            id: "strategy-default".into(),
+            name: "strategy-default".into(),
+            args: DEFAULT_STRATEGY_ARGS.into(),
             source: "builtin".into(),
             latency_ms: None,
             available: None,
@@ -113,7 +158,7 @@ pub fn args_for(state: &RouterFileState, id: &str) -> Vec<String> {
         return parse_args("--split 1+s --disorder 3+s --auto=torst");
     }
     if id == "medium" {
-        return parse_args(YT_NEW_FIX);
+        return parse_args(DEFAULT_STRATEGY_ARGS);
     }
     if let Some(strategy) = state.strategies.iter().find(|s| s.id == id) {
         let parsed = parse_args(&strategy.args);
@@ -121,18 +166,18 @@ pub fn args_for(state: &RouterFileState, id: &str) -> Vec<String> {
             return parsed;
         }
     }
-    if let Some(fallback) = state.strategies.iter().find(|s| s.id == "strategy-yt-new-fix") {
+    if let Some(fallback) = state.strategies.iter().find(|s| s.id == "strategy-default") {
         let parsed = parse_args(&fallback.args);
         if !parsed.is_empty() {
             return parsed;
         }
     }
-    parse_args(YT_NEW_FIX)
+    parse_args(DEFAULT_STRATEGY_ARGS)
 }
 
 pub fn strategy_name(state: &RouterFileState, id: &str) -> String {
     if id == "medium" {
-        return "strategy-yt-new-fix".into();
+        return "strategy-default".into();
     }
     state
         .strategies
@@ -156,7 +201,7 @@ pub fn merge_fetched(
     let old = state.strategies.clone();
     let mut merged = Vec::new();
     for builtin in builtin_strategies() {
-        if builtin.id == "strategy-yt-new-fix" {
+        if builtin.id == "strategy-default" {
             continue;
         }
         merged.push(

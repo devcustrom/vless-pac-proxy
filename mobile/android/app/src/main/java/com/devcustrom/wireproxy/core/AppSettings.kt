@@ -16,7 +16,7 @@ object AppSettings {
         private set
     var dpiEnabled by mutableStateOf(true)
         private set
-    var dpiMode by mutableStateOf("strategy-yt-new-fix")
+    var dpiMode by mutableStateOf("strategy-default")
         private set
     var autoStrategy by mutableStateOf(true)
         private set
@@ -36,8 +36,8 @@ object AppSettings {
         autoStrategy = store.getBoolean("auto_strategy", true)
         val storedMode = store.getString("dpi_mode", null)
         dpiMode = when (storedMode) {
-            null, "medium" -> "strategy-yt-new-fix"
-            else -> storedMode.takeIf { strategyId.matches(it) } ?: "strategy-yt-new-fix"
+            null, "medium" -> "strategy-default"
+            else -> storedMode.takeIf { strategyId.matches(it) } ?: "strategy-default"
         }
         directDomains = store.getString("direct_domains", "") ?: ""
         excludedPackages = (store.getString("excluded_packages", "") ?: "")

@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
 use crate::net::dns_guard;
+use crate::route_plan::{resolve_route, route_override_for, state_for, MethodAvailability, RouteMethod, RouteOverride};
 use crate::routing::{AutoChannel, Channel, Routing};
 use crate::state::AppState;
 use crate::vless::{WIREPROXY_HTTP_PORT, XRAY_HTTP_PORT};
@@ -107,56 +108,103 @@ async fn connect_local(port: u16) -> Result<TcpStream> {
         .with_context(|| format!("локальный прокси 127.0.0.1:{port} недоступен"))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RouteTarget {
+    Direct,
+    Channel(Channel),
+    Dpi(u16),
+}
+
+impl RouteTarget {
+    fn is_direct(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    fn is_proxy(self) -> bool {
+        !self.is_direct()
+    }
+}
+
 async fn effective_route(
     state: &AppState,
     routing: &Routing,
     host: &str,
     port: u16,
-) -> Option<Channel> {
+) -> RouteTarget {
     // Домены локального плагина всегда идут в локальный HTTP/HTTPS-прокси,
     // даже если системный прокси включён.
     if is_local_domain(state, host) {
-        return None;
+        return RouteTarget::Direct;
     }
     if routing.is_direct_override(host) {
-        return None;
+        return RouteTarget::Direct;
     }
     // Закреплённый профиль важнее авто-выбора и всегда идёт через Xray,
     // даже если канал считается нездоровым: подмены быть не должно.
     if routing.pin_for(host).is_some() {
-        return Some(Channel::Vless);
+        return RouteTarget::Channel(Channel::Vless);
     }
-    // Явный режим «всегда через VPN»: прямой 200 может быть региональной
-    // заглушкой, поэтому авто-выбор и directFirst здесь не применяются.
-    if let Some(route) = routing.vpn_only_channel(host) {
-        return Some(route);
+    let settings = state.settings_snapshot();
+    let sets = state.domain_sets_snapshot();
+    let states = state.store.domain_states().unwrap_or_default();
+    let has_state = state_for(host, &states).is_some();
+    let override_mode = route_override_for(host, &sets);
+    if has_state || !matches!(override_mode, RouteOverride::Auto) {
+        let dpi_port = if settings.dpi_enabled {
+            crate::dpi_engine::active_port()
+        } else {
+            None
+        };
+        let vpn_healthy = routing.vless_healthy || routing.wg_healthy;
+        let resolved = resolve_route(
+            host,
+            &sets,
+            &states,
+            MethodAvailability {
+                vpn: vpn_healthy,
+                dpi: dpi_port.is_some(),
+            },
+        );
+        return match resolved.method {
+            RouteMethod::Direct => RouteTarget::Direct,
+            RouteMethod::Dpi => {
+                if let Some(proxy_port) = dpi_port {
+                    RouteTarget::Dpi(proxy_port)
+                } else if vpn_healthy {
+                    RouteTarget::Channel(routing.available(routing.vpn_default))
+                } else {
+                    RouteTarget::Direct
+                }
+            }
+            RouteMethod::Vpn => {
+                if vpn_healthy {
+                    RouteTarget::Channel(routing.available(routing.vpn_default))
+                } else if let Some(proxy_port) = dpi_port {
+                    RouteTarget::Dpi(proxy_port)
+                } else {
+                    RouteTarget::Direct
+                }
+            }
+        };
     }
     // Автопроверка уже сравнила скорость путей — её решение не переопределяем.
     if let Some(choice) = routing.auto_for(host) {
         return match choice.channel {
-            AutoChannel::Direct => {
-                if choice.via_zapret && !crate::zapret::service_running_cached(state) {
-                    Some(routing.available(routing.vpn_default))
-                } else {
-                    None
-                }
-            }
-            AutoChannel::Wireguard => Some(routing.available(Channel::Wireguard)),
-            AutoChannel::Vless => Some(routing.available(Channel::Vless)),
+            AutoChannel::Direct => RouteTarget::Direct,
+            AutoChannel::Wireguard => RouteTarget::Channel(routing.available(Channel::Wireguard)),
+            AutoChannel::Vless => RouteTarget::Channel(routing.available(Channel::Vless)),
         };
     }
-    let route = routing.route_for(host)?;
-    let settings = state.settings_snapshot();
+    let Some(route) = routing.route_for(host) else {
+        return RouteTarget::Direct;
+    };
     if !settings.direct_first {
-        return Some(route);
-    }
-    if !crate::zapret::service_running_cached(state) {
-        return Some(route);
+        return RouteTarget::Channel(route);
     }
     if direct_probe_ok(state, host, port).await {
-        None
+        RouteTarget::Direct
     } else {
-        Some(route)
+        RouteTarget::Channel(route)
     }
 }
 
@@ -240,10 +288,10 @@ async fn tunnel(
     let route = effective_route(&state, &routing, &host, port).await;
     let explicit_direct = routing.is_direct_override(&host);
     let auto_direct =
-        route.is_none() && !explicit_direct && !local && auto_private_direct(&state, &host).await;
+        route.is_direct() && !explicit_direct && !local && auto_private_direct(&state, &host).await;
     let allow_private = explicit_direct || auto_direct || local;
     if !local {
-        if route.is_some() || !allow_private {
+        if route.is_proxy() || !allow_private {
             reject_forbidden(&host)?;
         } else {
             reject_forbidden_direct(&host)?;
@@ -252,18 +300,24 @@ async fn tunnel(
     if let Err(e) = state.store.note_visit(&host) {
         wlog!("история сайтов: {e:#}");
     }
-    let pinned = route.is_some() && routing.pin_for(&host).is_some();
+    let pinned = matches!(route, RouteTarget::Channel(_)) && routing.pin_for(&host).is_some();
     let route_label = if local {
         "local"
     } else if pinned {
         "pin"
     } else {
-        route
-            .map(|c| match c {
-                Channel::Wireguard => "wireguard",
-                Channel::Vless => "vless",
-            })
-            .unwrap_or(if auto_direct { "direct-auto" } else { "direct" })
+        match route {
+            RouteTarget::Channel(Channel::Wireguard) => "wireguard",
+            RouteTarget::Channel(Channel::Vless) => "vless",
+            RouteTarget::Dpi(_) => "dpi",
+            RouteTarget::Direct => {
+                if auto_direct {
+                    "direct-auto"
+                } else {
+                    "direct"
+                }
+            }
+        }
     };
     wlog!("CONNECT {host}:{port} [VPN:{route_label}]");
 
@@ -277,8 +331,9 @@ async fn tunnel(
         connect_local(local_port).await?
     } else {
         match route {
-            Some(ch) => connect_proxy_tunnel(ch, target).await?,
-            None => direct_connect(&host, port, allow_private).await?,
+            RouteTarget::Channel(ch) => connect_proxy_tunnel(ch, target).await?,
+            RouteTarget::Dpi(dpi_port) => connect_socks_tunnel(dpi_port, &host, port).await?,
+            RouteTarget::Direct => direct_connect(&host, port, allow_private).await?,
         }
     };
     client
@@ -311,10 +366,10 @@ async fn forward_http(
     let route = effective_route(&state, &routing, &host, port).await;
     let explicit_direct = routing.is_direct_override(&host);
     let auto_direct =
-        route.is_none() && !explicit_direct && !local && auto_private_direct(&state, &host).await;
+        route.is_direct() && !explicit_direct && !local && auto_private_direct(&state, &host).await;
     let allow_private = explicit_direct || auto_direct || local;
     if !local {
-        if route.is_some() || !allow_private {
+        if route.is_proxy() || !allow_private {
             reject_forbidden(&host)?;
         } else {
             reject_forbidden_direct(&host)?;
@@ -323,22 +378,28 @@ async fn forward_http(
     if let Err(e) = state.store.note_visit(&host) {
         wlog!("история сайтов: {e:#}");
     }
-    let pinned = route.is_some() && routing.pin_for(&host).is_some();
+    let pinned = matches!(route, RouteTarget::Channel(_)) && routing.pin_for(&host).is_some();
     let route_label = if local {
         "local"
     } else if pinned {
         "pin"
     } else {
-        route
-            .map(|c| match c {
-                Channel::Wireguard => "wireguard",
-                Channel::Vless => "vless",
-            })
-            .unwrap_or(if auto_direct { "direct-auto" } else { "direct" })
+        match route {
+            RouteTarget::Channel(Channel::Wireguard) => "wireguard",
+            RouteTarget::Channel(Channel::Vless) => "vless",
+            RouteTarget::Dpi(_) => "dpi",
+            RouteTarget::Direct => {
+                if auto_direct {
+                    "direct-auto"
+                } else {
+                    "direct"
+                }
+            }
+        }
     };
     let path = match route {
-        Some(_) => url.to_string(),
-        None => match url.query() {
+        RouteTarget::Channel(_) => url.to_string(),
+        RouteTarget::Direct | RouteTarget::Dpi(_) => match url.query() {
             Some(q) => format!("{}?{q}", url.path()),
             None => url.path().to_string(),
         },
@@ -376,16 +437,17 @@ async fn forward_http(
         connect_local(local_port).await?
     } else {
         match route {
-            Some(ch) => {
-                let port = match ch {
+            RouteTarget::Channel(ch) => {
+                let proxy_port = match ch {
                     Channel::Wireguard => WIREPROXY_HTTP_PORT,
                     Channel::Vless => XRAY_HTTP_PORT,
                 };
-                TcpStream::connect(("127.0.0.1", port))
+                TcpStream::connect(("127.0.0.1", proxy_port))
                     .await
-                    .with_context(|| format!("upstream-прокси недоступен ({port})"))?
+                    .with_context(|| format!("upstream-прокси недоступен ({proxy_port})"))?
             }
-            None => direct_connect(&host, port, allow_private).await?,
+            RouteTarget::Dpi(dpi_port) => connect_socks_tunnel(dpi_port, &host, port).await?,
+            RouteTarget::Direct => direct_connect(&host, port, allow_private).await?,
         }
     };
     upstream.write_all(out.as_bytes()).await?;
@@ -420,6 +482,52 @@ fn reject_forbidden_direct(host: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn connect_socks_tunnel(proxy_port: u16, host: &str, dest_port: u16) -> Result<TcpStream> {
+    if host.is_empty() || host.len() > 255 {
+        bail!("некорректный хост для SOCKS5");
+    }
+    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let mut stream = connect_local(proxy_port).await?;
+        stream.write_all(&[5, 1, 0]).await?;
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).await?;
+        if greeting != [5, 0] {
+            bail!("ciadpi отклонил SOCKS5-приветствие");
+        }
+        let mut request = vec![5u8, 1, 0, 3, host.len() as u8];
+        request.extend_from_slice(host.as_bytes());
+        request.extend_from_slice(&dest_port.to_be_bytes());
+        stream.write_all(&request).await?;
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).await?;
+        if head[0] != 5 || head[1] != 0 {
+            bail!("ciadpi SOCKS5 connect error {}", head[1]);
+        }
+        match head[3] {
+            1 => {
+                let mut skip = [0u8; 6];
+                stream.read_exact(&mut skip).await?;
+            }
+            4 => {
+                let mut skip = [0u8; 18];
+                stream.read_exact(&mut skip).await?;
+            }
+            3 => {
+                let mut len = [0u8; 1];
+                stream.read_exact(&mut len).await?;
+                let mut skip = vec![0u8; len[0] as usize + 2];
+                stream.read_exact(&mut skip).await?;
+            }
+            other => bail!("ciadpi SOCKS5 неизвестный тип адреса {other}"),
+        }
+        Ok::<TcpStream, anyhow::Error>(stream)
+    })
+    .await
+    .context("таймаут SOCKS5-подключения к ciadpi")??;
+    let _ = &mut stream;
+    Ok(stream)
 }
 
 async fn connect_proxy_tunnel(channel: Channel, target: &str) -> Result<TcpStream> {

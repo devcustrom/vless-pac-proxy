@@ -13,6 +13,10 @@ const r = computed(() => props.s?.router || null)
 const settings = computed(() => r.value?.settings || {})
 const runtime = computed(() => r.value?.runtime || {})
 const strategies = computed(() => r.value?.strategies || [])
+const desktopEnabled = computed(() => !!props.s?.dpiEnabled)
+const desktopRunning = computed(() => !!props.s?.dpiRunning)
+const desktopPort = computed(() => props.s?.dpiPort || 0)
+const desktopStrategy = computed(() => props.s?.dpiStrategy || 'strategy-default')
 const states = computed(() => props.s?.domainStates || {})
 const brokenDomains = computed(() =>
   Object.values(states.value).filter((state) => state.directBroken),
@@ -40,6 +44,24 @@ function refreshStrategies() {
 
 function autoStrategy() {
   return run('auto', () => post('/api/router/strategies/auto', {}))
+}
+
+function refreshStatus() {
+  window.dispatchEvent(new Event('wpc:status-refresh'))
+}
+
+function setDesktopDpi(value) {
+  return run('desktop-dpi', async () => {
+    await post('/api/dpi', { enabled: value })
+    refreshStatus()
+  })
+}
+
+function autoDesktopStrategy() {
+  return run('desktop-auto', async () => {
+    await post('/api/dpi', { auto: true })
+    refreshStatus()
+  })
 }
 </script>
 
@@ -113,17 +135,17 @@ function autoStrategy() {
     <Card
       v-else
       title="Обход DPI (ByeDPI)"
-      description="DPI-маршрут применяется к доменам с пометкой «Напрямую не открывается»; стратегии — из каталога Zaprett byedpi."
+      description="Локальный ciadpi-адаптер: домены с пометкой «Напрямую не открывается» идут через DPI, при неудаче — VPN."
     >
       <template #icon><Wifi class="h-4 w-4 text-primary" /></template>
-      <div class="space-y-3 text-sm">
-        <p class="text-muted-foreground">
-          Маршрут домена выбирается автоматически: контентная проба напрямую → DPI → VPN.
-          На NanoPi DPI-движок ciadpi работает в составе LAN-шлюза; на Desktop используется
-          платформенный адаптер. Ручной список стратегий и YouTube-исключения убраны.
-        </p>
+      <div class="space-y-4 text-sm">
         <div class="flex flex-wrap items-center gap-2">
-          <Badge variant="outline">стратегий: {{ strategies.length }}</Badge>
+          <Badge :variant="desktopEnabled ? 'success' : 'outline'">
+            DPI {{ desktopEnabled ? 'включён' : 'выключен' }}
+          </Badge>
+          <Badge :variant="desktopRunning ? 'success' : 'secondary'">
+            {{ desktopRunning ? `ciadpi :${desktopPort}` : 'ciadpi остановлен' }}
+          </Badge>
           <Badge v-if="brokenDomains.length" variant="warning">
             «Напрямую не открывается»: {{ brokenDomains.length }}
           </Badge>
@@ -131,10 +153,34 @@ function autoStrategy() {
             Домены и маршруты →
           </RouterLink>
         </div>
-        <p v-if="!brokenDomains.length" class="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Activity class="h-3.5 w-3.5" />
-          Проблемных доменов пока не найдено.
-        </p>
+
+        <div class="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-3">
+          <div class="min-w-0">
+            <div class="text-sm font-medium">Обход DPI</div>
+            <div class="text-xs text-muted-foreground">
+              Запускает локальный ByeDPI/ciadpi и включает шаг DPI в цепочке direct → DPI → VPN.
+              При первом включении ciadpi скачивается автоматически (Windows x64 / Linux x64/arm64).
+            </div>
+          </div>
+          <Switch :model-value="desktopEnabled" :disabled="!!busy" @update:model-value="setDesktopDpi" />
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <p class="text-xs text-muted-foreground">
+            Глобальный fallback: {{ desktopStrategy || '—' }}. Ручной список стратегий не требуется.
+          </p>
+          <Button size="sm" variant="outline" :loading="busy === 'desktop-auto'" :disabled="!!busy" @click="autoDesktopStrategy">
+            Подобрать стратегию
+          </Button>
+        </div>
+
+        <div v-if="brokenDomains.length" class="rounded-lg border bg-muted/30 p-3 text-xs">
+          <div class="flex flex-wrap gap-1.5">
+            <Badge v-for="item in brokenDomains.slice(0, 12)" :key="item.domain" variant="warning">
+              {{ item.domain }}<template v-if="item.dpiStrategy"> · {{ item.dpiStrategy }}</template>
+            </Badge>
+          </div>
+        </div>
       </div>
     </Card>
   </div>

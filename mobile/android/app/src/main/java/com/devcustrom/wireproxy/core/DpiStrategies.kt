@@ -41,8 +41,7 @@ data class DpiStrategy(
 )
 
 object ByeDpiArgs {
-    const val YT_NEW_FIX =
-        "-d1 -s1+s -d3+s -s6+s -d9+s -s12+s -d15+s -d20+s -d25+s -d30+s -d35+s -a1"
+    const val DEFAULT_ARGS = "-o 2 --auto=t,r,a,s -d 2"
 
     /**
      * Splits a strategy line into ciadpi argv tokens (quotes are stripped) and
@@ -107,9 +106,9 @@ object DpiStrategyStore {
 
     private val builtinStrategies = listOf(
         DpiStrategy(
-            id = "strategy-yt-new-fix",
-            name = "strategy-yt-new-fix",
-            args = ByeDpiArgs.YT_NEW_FIX,
+            id = "strategy-default",
+            name = "strategy-default",
+            args = ByeDpiArgs.DEFAULT_ARGS,
             source = "builtin",
         ),
         DpiStrategy(
@@ -176,7 +175,7 @@ object DpiStrategyStore {
 
     fun nameFor(id: String): String =
         items.firstOrNull { it.id == id }?.name ?: when (id) {
-            "medium" -> "strategy-yt-new-fix"
+            "medium" -> "strategy-default"
             else -> id
         }
 
@@ -185,12 +184,12 @@ object DpiStrategyStore {
         if (id == "aggressive") {
             return ByeDpiArgs.parse("--split 1+s --disorder 3+s --auto=torst")
         }
-        if (id == "medium") return ByeDpiArgs.parse(ByeDpiArgs.YT_NEW_FIX)
+        if (id == "medium") return ByeDpiArgs.parse(ByeDpiArgs.DEFAULT_ARGS)
         val strategy = items.firstOrNull { it.id == id }
         val parsed = strategy?.let { ByeDpiArgs.parse(it.args) }.orEmpty()
         if (parsed.isNotEmpty()) return parsed
-        val fallback = items.firstOrNull { it.id == "strategy-yt-new-fix" }
-        return ByeDpiArgs.parse(fallback?.args ?: ByeDpiArgs.YT_NEW_FIX)
+        val fallback = items.firstOrNull { it.id == "strategy-default" }
+        return ByeDpiArgs.parse(fallback?.args ?: ByeDpiArgs.DEFAULT_ARGS)
     }
 
     fun recordResult(id: String, latencyMs: Long?, error: String?) {
@@ -259,7 +258,7 @@ object DpiStrategyStore {
                 val existing = items.toList()
                 val merged = mutableListOf<DpiStrategy>()
                 // Built-ins first (light/aggressive), then remote repository order.
-                existing.filter { it.source == "builtin" && it.id != "strategy-yt-new-fix" }
+                existing.filter { it.source == "builtin" && it.id != "strategy-default" }
                     .forEach { merged.add(it) }
                 fetched.forEach { remote ->
                     val old = existing.firstOrNull { it.id == remote.id }

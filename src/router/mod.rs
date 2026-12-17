@@ -30,7 +30,7 @@ pub struct RouterContext {
     pub file: RwLock<RouterFileState>,
     pub status: StdMutex<RuntimeStatus>,
     pub apply_lock: AsyncMutex<()>,
-    pub byedpi: AsyncMutex<Option<tokio::process::Child>>,
+    pub byedpi: AsyncMutex<Vec<(String, tokio::process::Child)>>,
     pub last_fingerprint: StdMutex<Option<String>>,
     pub wake: Notify,
 }
@@ -111,9 +111,12 @@ pub fn materialize_without_profile(
     if !file.settings.gateway_requested() {
         return false;
     }
-    let byedpi_port = ctx.byedpi_port();
-    let dpi_available = file.settings.dpi_enabled && byedpi_port.is_some();
-    *config = xray_config::build_direct_config(store, byedpi_port, dpi_available);
+    let byedpi_ports = if file.settings.dpi_enabled {
+        ctx.byedpi_ports()
+    } else {
+        std::collections::HashMap::new()
+    };
+    *config = xray_config::build_direct_config(store, &byedpi_ports, &file.settings.dpi_strategy);
     let target = dir.join("xray-config.json");
     if let Err(error) = std::fs::write(
         &target,
@@ -466,7 +469,7 @@ pub async fn run() -> Result<()> {
         file: RwLock::new(file_state),
         status: StdMutex::new(RuntimeStatus::default()),
         apply_lock: AsyncMutex::new(()),
-        byedpi: AsyncMutex::new(None),
+        byedpi: AsyncMutex::new(Vec::new()),
         last_fingerprint: StdMutex::new(None),
         wake: Notify::new(),
     });

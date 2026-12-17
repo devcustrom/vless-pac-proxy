@@ -103,6 +103,14 @@ pub async fn start_services(state: Arc<AppState>) {
         crate::net::local_proxy::preflight_ports(&state).await;
         crate::net::local_proxy::start(&state);
     }
+    if !test_mode && !crate::router::is_active() && state.settings_snapshot().dpi_enabled {
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::dpi_engine::apply(&st).await {
+                crate::wlog!("dpi: автозапуск ciadpi — {error:#}");
+            }
+        });
+    }
     if state.settings_snapshot().telegram_enabled {
         if let Err(e) = crate::telegram::supervisor::start(&state) {
             wlog!("telegram: автозапуск не удался — {e:#}");
@@ -179,6 +187,7 @@ let app = Router::new()
         .route("/api/hwid", post(hwid_set))
         .route("/api/telegram", get(telegram_get).post(telegram_post))
         .route("/api/telegram/link", post(telegram_link))
+        .route("/api/dpi", get(dpi_get).post(dpi_post))
         .route("/api/zapret", get(zapret_gone).post(zapret_gone))
         .route("/api/docs", get(docs))
         .route("/api/update", get(update_check))
@@ -230,6 +239,7 @@ pub fn cleanup(state: &AppState) {
     crate::systemproxy::disable_on_exit();
     state.wg.shutdown();
     state.xr.shutdown();
+    crate::dpi_engine::stop();
     crate::telegram::supervisor::stop(state);
     crate::vless::pool::cleanup_test_processes();
     crate::paths::clear_panel_port(&state.dir);
@@ -241,6 +251,7 @@ pub fn cleanup(state: &AppState) {
 pub fn cleanup_for_update(state: &AppState) {
     state.wg.shutdown();
     state.xr.shutdown();
+    crate::dpi_engine::stop();
     crate::telegram::supervisor::stop(state);
     crate::net::local_proxy::stop(state);
     crate::vless::pool::cleanup_test_processes();
@@ -306,6 +317,119 @@ async fn autostart_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>)
             Json(json!({ "error": format!("{e:#}") })),
         )
             .into_response(),
+    }
+}
+
+fn dpi_status(st: &AppState) -> Value {
+    let settings = st.settings_snapshot();
+    let port = crate::dpi_engine::active_port();
+    json!({
+        "enabled": settings.dpi_enabled,
+        "running": port.is_some(),
+        "port": port.unwrap_or(0),
+        "strategy": settings.dpi_strategy,
+        "strategyName": crate::dpi_engine::strategy_display_name(&settings.dpi_strategy),
+    })
+}
+
+async fn dpi_get(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(dpi_status(&st))
+}
+
+async fn dpi_post(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    if crate::router::is_active() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "в router-режиме используйте /api/router/config" })),
+        )
+            .into_response();
+    }
+    if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+        if let Err(error) = st.update_settings(|settings| settings.dpi_enabled = enabled) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+        if enabled {
+            if let Err(error) = crate::dpi_engine::apply(&st).await {
+                let _ = st.update_settings(|settings| settings.dpi_enabled = false);
+                crate::dpi_engine::stop();
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("{error:#}") })),
+                )
+                    .into_response();
+            }
+            crate::route_auto::spawn_check_all(st.clone());
+        } else {
+            crate::dpi_engine::stop();
+        }
+        return Json(dpi_status(&st)).into_response();
+    }
+    if body.get("auto").and_then(Value::as_bool) == Some(true) {
+        if let Err(error) = st.update_settings(|settings| settings.dpi_enabled = true) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+        match crate::dpi_engine::auto_select(&st).await {
+            Ok(Some(id)) => {
+                let mut value = dpi_status(&st);
+                value["bestStrategy"] = json!(id);
+                crate::route_auto::spawn_check_all(st.clone());
+                Json(value).into_response()
+            }
+            Ok(None) => {
+                crate::dpi_engine::stop();
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "ни одна DPI-стратегия не прошла проверку" })),
+                )
+                    .into_response()
+            }
+            Err(error) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("{error:#}") })),
+            )
+                .into_response(),
+        }
+    } else if let Some(strategy) = body.get("strategy").and_then(Value::as_str) {
+        let id = strategy.trim();
+        if id.is_empty()
+            || id.len() > 80
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "некорректный id стратегии" })),
+            )
+                .into_response();
+        }
+        if let Err(error) = st.update_settings(|settings| settings.dpi_strategy = id.to_string()) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+        if st.settings_snapshot().dpi_enabled {
+            if let Err(error) = crate::dpi_engine::apply(&st).await {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("{error:#}") })),
+                )
+                    .into_response();
+            }
+        }
+        Json(dpi_status(&st)).into_response()
+    } else {
+        Json(dpi_status(&st)).into_response()
     }
 }
 
@@ -741,548 +865,6 @@ async fn telegram_link(State(st): State<Arc<AppState>>) -> Response {
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("{e:#}") })),
-        )
-            .into_response(),
-    }
-}
-
-async fn zapret_get(State(st): State<Arc<AppState>>) -> Json<Value> {
-    Json(crate::zapret::status_json(&st))
-}
-
-async fn zapret_post(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    let action = body.get("action").and_then(Value::as_str).unwrap_or("");
-    match action {
-        "download" => {
-            if !crate::zapret::supported() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "Zapret поддерживается только на Windows" })),
-                )
-                    .into_response();
-            }
-            let variant = body
-                .get("variant")
-                .and_then(Value::as_str)
-                .and_then(crate::zapret::bundle::BundleVariant::parse)
-                .unwrap_or(crate::zapret::bundle::BundleVariant::Zapret2);
-            match crate::zapret::bundle::install(&st, variant).await {
-                Ok(info) => {
-                    crate::zapret::clear_error(&st);
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    Json(json!({
-                        "ok": true,
-                        "bundle": info,
-                        "status": crate::zapret::status_json(&st),
-                    }))
-                    .into_response()
-                }
-                Err(e) => {
-                    crate::zapret::record_error(&st, &e);
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("{e:#}") })),
-                    )
-                        .into_response()
-                }
-            }
-        }
-        "install" => {
-            let available = crate::zapret::preset::list_presets(&st.dir);
-            let mut names: Vec<String> = body
-                .get("presets")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut seen = std::collections::HashSet::new();
-            names.retain(|name| seen.insert(name.clone()));
-            if names.is_empty() {
-                let preset = body
-                    .get("preset")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                names.push(if preset.is_empty() {
-                    crate::zapret::selected_preset(&st)
-                } else {
-                    preset.to_string()
-                });
-            }
-            if names.iter().any(|name| {
-                !crate::zapret::preset::valid_preset_name(&st.dir, name)
-                    || !available.iter().any(|item| &item.name == name)
-            }) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "некорректный или неизвестный пресет Zapret" })),
-                )
-                    .into_response();
-            }
-            let merged = if names.len() > 1 {
-                match crate::zapret::preset::parse_presets(&st.dir, &names) {
-                    Ok(args) => Some(args),
-                    Err(e) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({ "error": format!("{e:#}") })),
-                        )
-                            .into_response()
-                    }
-                }
-            } else {
-                None
-            };
-            if let Err(e) = st.update_settings(|settings| {
-                settings.zapret_preset = names[0].clone();
-                settings.zapret_presets = names.clone();
-                settings.zapret_catalog_strategy.clear();
-            }) {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-            let result = match merged {
-                Some(args) => crate::zapret::preset::ensure_user_lists(&st.dir)
-                    .and_then(|_| crate::zapret::service::install_args(&st.dir, args)),
-                None => crate::zapret::install(&st, &names[0]),
-            };
-            match result {
-                Ok(()) => {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    crate::route_auto::spawn_check_all(st.clone());
-                    Json(json!({
-                        "ok": true,
-                        "message": "установщик службы запущен (подтвердите UAC)",
-                        "status": crate::zapret::status_json(&st),
-                    }))
-                    .into_response()
-                }
-                Err(e) => {
-                    crate::zapret::record_error(&st, &e);
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("{e:#}") })),
-                    )
-                        .into_response()
-                }
-            }
-        }
-        "remove" => match crate::zapret::remove(&st) {
-            Ok(()) => {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                crate::route_auto::spawn_check_all(st.clone());
-                Json(json!({
-                    "ok": true,
-                    "message": "удаление службы запущено (подтвердите UAC)",
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response()
-            }
-            Err(e) => {
-                crate::zapret::record_error(&st, &e);
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response()
-            }
-        },
-        "start" => match crate::zapret::start(&st) {
-            Ok(_) => {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                crate::route_auto::spawn_check_all(st.clone());
-                Json(crate::zapret::status_json(&st)).into_response()
-            }
-            Err(e) => {
-                crate::zapret::record_error(&st, &e);
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response()
-            }
-        },
-        "stop" => match crate::zapret::stop(&st) {
-            Ok(_) => {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                crate::route_auto::spawn_check_all(st.clone());
-                Json(crate::zapret::status_json(&st)).into_response()
-            }
-            Err(e) => {
-                crate::zapret::record_error(&st, &e);
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response()
-            }
-        },
-        "set-preset" => {
-            let Some(preset) = body.get("preset").and_then(Value::as_str) else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "нужен preset" })),
-                )
-                    .into_response();
-            };
-            let available = crate::zapret::preset::list_presets(&st.dir);
-            if !crate::zapret::preset::valid_preset_name(&st.dir, preset)
-                || !available.iter().any(|item| item.name == preset)
-            {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "неизвестный пресет Zapret" })),
-                )
-                    .into_response();
-            }
-            if let Err(e) = st.update_settings(|settings| {
-                settings.zapret_preset = preset.to_string();
-            }) {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-            Json(crate::zapret::status_json(&st)).into_response()
-        }
-        "open-folder" => match crate::zapret::open_folder(&st) {
-            Ok(()) => Json(json!({ "ok": true })).into_response(),
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("{e:#}") })),
-            )
-                .into_response(),
-        },
-        "probe" => {
-            if !crate::zapret::service_running_cached(&st) {
-                return Json(json!({
-                    "ok": false,
-                    "running": false,
-                    "error": "служба Zapret не запущена — установите и запустите её",
-                }))
-                .into_response();
-            }
-            let client = st.client("zapret-probe", None);
-            let mut domains = st.settings_snapshot().zapret_domains;
-            if domains.is_empty() {
-                domains = vec!["www.youtube.com".into(), "discord.com".into()];
-            }
-            let targets: Vec<(String, String)> = domains
-                .into_iter()
-                .take(8)
-                .map(|domain| (domain.clone(), format!("https://{domain}/")))
-                .collect();
-            let mut results = Vec::new();
-            for (name, url) in targets {
-                let started = std::time::Instant::now();
-                let response = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    client.get(url).send(),
-                )
-                .await;
-                let (code, error) = match response {
-                    Ok(Ok(resp)) => (resp.status().as_u16().to_string(), None),
-                    Ok(Err(e)) => ("000".to_string(), Some(e.to_string())),
-                    Err(_) => ("000".to_string(), Some("таймаут".to_string())),
-                };
-                results.push(json!({
-                    "name": name,
-                    "code": code,
-                    "ms": started.elapsed().as_millis() as u64,
-                    "error": error,
-                }));
-            }
-            Json(json!({
-                "ok": true,
-                "running": true,
-                "targets": results,
-            }))
-            .into_response()
-        }
-        "auto-tune" => match crate::zapret::autotune::start(&st) {
-            Ok(()) => Json(json!({
-                "ok": true,
-                "message": "автоподбор запущен (подтвердите UAC)",
-                "status": crate::zapret::status_json(&st),
-            }))
-            .into_response(),
-            Err(e) => {
-                crate::zapret::record_error(&st, &e);
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response()
-            }
-        },
-        "generate-strategies" => {
-            let domain = body.get("domain").and_then(Value::as_str).unwrap_or("");
-            let scan = body
-                .get("scan")
-                .and_then(Value::as_str)
-                .unwrap_or("veryquick");
-            match crate::zapret::autotune::start_for_domain(&st, domain, scan) {
-                Ok(()) => Json(json!({
-                    "ok": true,
-                    "message": "генерация стратегий запущена (подтвердите UAC)",
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => {
-                    crate::zapret::record_error(&st, &e);
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("{e:#}") })),
-                    )
-                        .into_response()
-                }
-            }
-        }
-        "apply-strategy" => {
-            let Some(index) = body
-                .get("index")
-                .and_then(Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-            else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "нужен index стратегии" })),
-                )
-                    .into_response();
-            };
-            match crate::zapret::autotune::apply_candidate(&st, index) {
-                Ok(()) => Json(json!({
-                    "ok": true,
-                    "message": "установщик стратегии запущен (подтвердите UAC)",
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => {
-                    crate::zapret::record_error(&st, &e);
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("{e:#}") })),
-                    )
-                        .into_response()
-                }
-            }
-        }
-        "save-strategy" => {
-            let Some(index) = body
-                .get("index")
-                .and_then(Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-            else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "нужен index стратегии" })),
-                )
-                    .into_response();
-            };
-            match crate::zapret::autotune::save_candidate(&st, index) {
-                Ok(preset) => Json(json!({
-                    "ok": true,
-                    "preset": preset,
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => {
-                    crate::zapret::record_error(&st, &e);
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("{e:#}") })),
-                    )
-                        .into_response()
-                }
-            }
-        }
-        "catalog-status" => Json(crate::zapret::status_json(&st)).into_response(),
-        "catalog-refresh" => {
-            match crate::zapret::catalog::refresh(&st).await {
-                Ok(report) => Json(json!({
-                    "ok": true,
-                    "report": report,
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response(),
-            }
-        }
-        "catalog-download" => {
-            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
-            if id.is_empty() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "нужен id элемента каталога" })),
-                )
-                    .into_response();
-            }
-            match crate::zapret::catalog::download(&st, id).await {
-                Ok(count) => Json(json!({
-                    "ok": true,
-                    "downloaded": count,
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response(),
-            }
-        }
-        "catalog-download-all" => {
-            match crate::zapret::catalog::download_all_strategies(&st).await {
-                Ok(report) => Json(json!({
-                    "ok": true,
-                    "report": report,
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response(),
-            }
-        }
-        "catalog-apply" => {
-            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
-            if id.is_empty() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "нужен id стратегии" })),
-                )
-                    .into_response();
-            }
-            match crate::zapret::catalog::apply(&st, id).await {
-                Ok(()) => Json(json!({
-                    "ok": true,
-                    "message": "установщик стратегии каталога запущен (подтвердите UAC)",
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => {
-                    crate::zapret::record_error(&st, &e);
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": format!("{e:#}") })),
-                    )
-                        .into_response()
-                }
-            }
-        }
-        "catalog-preview" => {
-            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
-            match crate::zapret::catalog::preview_json(&st, id) {
-                Ok(preview) => Json(json!({ "ok": true, "preview": preview })).into_response(),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response(),
-            }
-        }
-        "catalog-test" => {
-            let domains: Vec<String> = body
-                .get("domains")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            match crate::zapret::catalog::start_test(&st, &domains).await {
-                Ok(()) => Json(json!({
-                    "ok": true,
-                    "message": "проверка стратегий запущена (подтвердите UAC)",
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response(),
-            }
-        }
-        "catalog-test-reset" => {
-            let force = body
-                .get("force")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            match crate::zapret::catalog::reset_test(&st, force) {
-                Ok(()) => Json(json!({
-                    "ok": true,
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response(),
-            }
-        }
-        "catalog-select" => {
-            let lists: Vec<String> = body
-                .get("lists")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let ipsets: Vec<String> = body
-                .get("ipsets")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            match crate::zapret::catalog::select(&st, &lists, &ipsets) {
-                Ok(()) => Json(json!({
-                    "ok": true,
-                    "status": crate::zapret::status_json(&st),
-                }))
-                .into_response(),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{e:#}") })),
-                )
-                    .into_response(),
-            }
-        }
-        "refresh" => Json(crate::zapret::status_json(&st)).into_response(),
-        _ => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "action должен быть install|remove|start|stop|set-preset|open-folder|auto-tune|generate-strategies|apply-strategy|save-strategy|catalog-status|catalog-refresh|catalog-download|catalog-download-all|catalog-preview|catalog-test|catalog-test-reset|catalog-apply|catalog-select|probe|refresh"
-            })),
         )
             .into_response(),
     }
@@ -2003,6 +1585,10 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
             "domains": local_domains.iter().map(|d| json!({ "domain": d.domain, "port": d.port })).collect::<Vec<_>>(),
         },
         "vpnDefault": settings.vpn_default,
+        "dpiEnabled": settings.dpi_enabled,
+        "dpiRunning": crate::dpi_engine::active_port().is_some(),
+        "dpiPort": crate::dpi_engine::active_port().unwrap_or(0),
+        "dpiStrategy": settings.dpi_strategy,
         "version": env!("CARGO_PKG_VERSION"),
         "hwid": settings.hwid,
         "onboardingDone": settings.onboarding_done,

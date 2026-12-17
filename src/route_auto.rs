@@ -463,29 +463,54 @@ pub async fn check_domain_route(
 
     let router_active = crate::router::is_active();
     let router_file = crate::router::context().map(|ctx| ctx.file_snapshot());
-    let dpi_enabled = router_file
+    let desktop_settings = st.settings_snapshot();
+    let router_dpi_enabled = router_file
         .as_ref()
         .map(|file| file.settings.dpi_enabled)
         .unwrap_or(false);
-    if state.direct_broken && router_active && dpi_enabled {
+    let desktop_dpi_enabled = !router_active
+        && desktop_settings.dpi_enabled
+        && crate::dpi_engine::active_port().is_some();
+    let dpi_enabled = if router_active {
+        router_dpi_enabled
+    } else {
+        desktop_dpi_enabled
+    };
+    if state.direct_broken && dpi_enabled {
         if let Some(url) = url_for_dpi.as_ref() {
-            let outcome = crate::router::probe::probe_domain(
-                &st.dir,
-                url,
-                state.probe_expect.as_deref(),
-                state.dpi_strategy.as_deref(),
-            )
-            .await;
-            state.dpi_ok = Some(outcome.ok);
-            if let Some(strategy) = outcome.strategy {
-                state.dpi_strategy = Some(strategy);
-            }
-            if outcome.ok {
-                probes.dpi = Some(ProbeResult::new("200", 0));
+            if router_active {
+                let outcome = crate::router::probe::probe_domain(
+                    &st.dir,
+                    url,
+                    state.probe_expect.as_deref(),
+                    state.dpi_strategy.as_deref(),
+                )
+                .await;
+                state.dpi_ok = Some(outcome.ok);
+                if let Some(strategy) = outcome.strategy {
+                    state.dpi_strategy = Some(strategy);
+                }
+                if outcome.ok {
+                    probes.dpi = Some(ProbeResult::new("200", 0));
+                } else {
+                    probes.dpi = Some(ProbeResult::broken("000", 0));
+                    if let Some(error) = outcome.error {
+                        state.last_error = Some(error);
+                    }
+                }
             } else {
-                probes.dpi = Some(ProbeResult::broken("000", 0));
-                if let Some(error) = outcome.error {
-                    state.last_error = Some(error);
+                let ok = crate::dpi_engine::probe_active(url, state.probe_expect.as_deref())
+                    .await
+                    .unwrap_or(false);
+                state.dpi_ok = Some(ok);
+                if state.dpi_strategy.is_none() {
+                    state.dpi_strategy = Some(desktop_settings.dpi_strategy.clone());
+                }
+                if ok {
+                    probes.dpi = Some(ProbeResult::new("200", 0));
+                } else {
+                    probes.dpi = Some(ProbeResult::broken("000", 0));
+                    state.last_error = Some("desktop DPI-проба не прошла".into());
                 }
             }
         }
@@ -503,11 +528,10 @@ pub async fn check_domain_route(
             || crate::engines::wireproxy::is_configured(&st.dir);
         vpn_enabled && has_config
     } else {
-        let settings = st.settings_snapshot();
-        (settings.xray_enabled && st.xr.is_running())
-            || (settings.wireguard_enabled && st.wg.is_running())
+        (desktop_settings.xray_enabled && st.xr.is_running())
+            || (desktop_settings.wireguard_enabled && st.wg.is_running())
     };
-    let dpi_available = router_active && dpi_enabled;
+    let dpi_available = dpi_enabled;
     let resolved = resolve_route(
         &domain,
         &sets,

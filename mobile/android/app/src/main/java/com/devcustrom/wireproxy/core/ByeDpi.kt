@@ -40,7 +40,7 @@ object ByeDpi {
 
     /** Starts ByeDPI (or reuses it) and takes one reference. */
     @Synchronized
-    fun start(context: Context, mode: String = "strategy-yt-new-fix"): Boolean {
+    fun start(context: Context, mode: String = "strategy-default"): Boolean {
         DpiStrategyStore.init(context)
         if (running && activeMode == mode) {
             refs += 1

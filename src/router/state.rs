@@ -48,7 +48,7 @@ fn default_panel_port() -> u16 {
     8787
 }
 fn default_dpi_strategy() -> String {
-    "strategy-yt-new-fix".into()
+    "strategy-default".into()
 }
 fn default_lan_if() -> String {
     "br-lan".into()
@@ -288,7 +288,7 @@ impl From<LegacySettings> for RouterSettings {
             lan_ip: if value.lan_ip.trim().is_empty() { "192.168.2.1".into() } else { value.lan_ip },
             dpi_enabled: value.dpi_enabled,
             dpi_strategy: if value.dpi_strategy.trim().is_empty() {
-                "strategy-yt-new-fix".into()
+                "strategy-default".into()
             } else {
                 value.dpi_strategy
             },
@@ -613,7 +613,7 @@ mod tests {
                 "directDomains": ["example.com"],
                 "youtubeDpi": true,
                 "dpiEnabled": true,
-                "dpiStrategy": "strategy-yt-new-fix",
+                "dpiStrategy": "strategy-default",
                 "telegramEnabled": true,
                 "telegramPort": 1443,
                 "telegramSecret": "11111111111111111111111111111111",
@@ -644,7 +644,8 @@ mod tests {
         assert!(file.settings.dpi_enabled);
         assert_eq!(file.settings.panel_port, 8787);
         assert!(!file.settings.panel_token.is_empty());
-        assert!(file.strategies.iter().any(|s| s.id == "strategy-yt-new-fix"));
+        assert_eq!(file.settings.dpi_strategy, "strategy-default");
+        assert!(file.strategies.iter().any(|s| s.id == "strategy-default"));
 
         let store = crate::store::Store::open(&dir).unwrap();
         let profiles = store.xray_profiles().unwrap();

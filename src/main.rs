@@ -15,7 +15,7 @@
 #![allow(dead_code)] // временно на время переноса (M0→M6): модули подключаются поэтапно
 use std::path::PathBuf;
 
-use wireproxy_control::{api, autostart, backup, install, local_hosts, local_tls, logging, mcp, paths, shell, single_instance, state, update, vless, wlog, zapret};
+use wireproxy_control::{api, autostart, backup, install, local_hosts, local_tls, logging, mcp, paths, shell, single_instance, state, update, vless, wlog};
 
 use clap::{Parser, Subcommand};
 
@@ -79,9 +79,6 @@ enum Command {
         #[arg(long)]
         zip: PathBuf,
     },
-    /// Служебный шаг проверки стратегий каталога (запускается с UAC)
-    #[command(hide = true)]
-    CatalogTest,
     /// Показать версию
     Version,
 }
@@ -137,7 +134,6 @@ fn run() -> anyhow::Result<()> {
             update::apply_pending_update(pid, &target, &dir, cli.panel_port)
         }
         Command::Restore { pid, zip } => backup::apply_restore(pid, &zip, &dir, cli.panel_port),
-        Command::CatalogTest => zapret::catalog::run_test_helper(&dir),
         Command::Version => {
             println!("wireproxy-control {}", env!("CARGO_PKG_VERSION"));
             Ok(())

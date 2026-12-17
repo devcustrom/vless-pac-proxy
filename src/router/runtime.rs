@@ -1,5 +1,6 @@
 //! Router-gateway: ByeDPI (ciadpi), nftables REDIRECT, DNS local-домен,
 //! dnsmasq addnhosts и согласование с движками desktop-ядра.
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
@@ -10,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use tokio::process::{Child, Command};
 
+use crate::route_plan::{resolve_route, MethodAvailability, RouteMethod};
 use crate::state::AppState;
 
 use super::engines::{bin_dir, ensure_ciadpi};
@@ -27,6 +29,9 @@ pub struct RuntimeStatus {
     pub byedpi_running: bool,
     pub tgws_running: bool,
     pub byedpi_port: u16,
+    /// strategy id -> локальный порт ciadpi (per-domain пул стратегий).
+    #[serde(default)]
+    pub byedpi_ports: HashMap<String, u16>,
     pub tgws_port: u16,
     pub tproxy_port: u16,
     pub local_ip: String,
@@ -35,6 +40,13 @@ pub struct RuntimeStatus {
 }
 
 impl RouterContext {
+    pub fn byedpi_ports(&self) -> HashMap<String, u16> {
+        self.status
+            .lock()
+            .map(|s| s.byedpi_ports.clone())
+            .unwrap_or_default()
+    }
+
     pub fn byedpi_port(&self) -> Option<u16> {
         let port = self
             .status
@@ -43,6 +55,92 @@ impl RouterContext {
             .unwrap_or(0);
         (port > 0).then_some(port)
     }
+
+    pub fn byedpi_port_for(&self, strategy: Option<&str>) -> Option<u16> {
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = strategy {
+            if let Some(port) = status.byedpi_ports.get(id) {
+                return (*port > 0).then_some(*port);
+            }
+        }
+        if status.byedpi_port > 0 {
+            Some(status.byedpi_port)
+        } else {
+            status
+                .byedpi_ports
+                .values()
+                .copied()
+                .filter(|p| *p > 0)
+                .min()
+        }
+    }
+}
+
+fn candidate_domains(
+    sets: &crate::store::DomainSets,
+    states: &HashMap<String, crate::store::DomainState>,
+) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    for list in [&sets.extra, &sets.direct, &sets.vpn_only, &sets.dpi] {
+        for domain in list {
+            let value = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !value.is_empty() {
+                all.insert(value);
+            }
+        }
+    }
+    for domain in states.keys() {
+        let value = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !value.is_empty() {
+            all.insert(value);
+        }
+    }
+    all
+}
+
+/// Набор стратегий, которые нужны работающему шлюзу: глобальный fallback +
+/// сохранённые стратегии DPI-доменов (не более 6 процессов на NanoPi).
+fn dpi_strategies_needed(st: &Arc<AppState>, file: &RouterFileState) -> Vec<String> {
+    let global = file.settings.dpi_strategy.trim().to_string();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |id: String, out: &mut Vec<String>| {
+        let value = id.trim().to_string();
+        if !value.is_empty() && !out.iter().any(|item| item == &value) {
+            out.push(value);
+        }
+    };
+    if !global.is_empty() {
+        push(global.clone(), &mut out);
+    }
+    let sets = st.store.domain_sets().unwrap_or_default();
+    let states: HashMap<String, crate::store::DomainState> = st
+        .store
+        .domain_states()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| (key.trim().to_ascii_lowercase(), value))
+        .collect();
+    for domain in candidate_domains(&sets, &states) {
+        if out.len() >= 6 {
+            break;
+        }
+        let resolved = resolve_route(
+            &domain,
+            &sets,
+            &states,
+            MethodAvailability {
+                vpn: true,
+                dpi: true,
+            },
+        );
+        if resolved.method != RouteMethod::Dpi {
+            continue;
+        }
+        if let Some(strategy) = resolved.dpi_strategy {
+            push(strategy, &mut out);
+        }
+    }
+    out
 }
 
 /// Применяет router-настройки и текущее состояние desktop-ядра.
@@ -68,6 +166,7 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
         let mut status = ctx.status.lock().unwrap_or_else(|e| e.into_inner());
         status.byedpi_running = false;
         status.byedpi_port = 0;
+        status.byedpi_ports.clear();
         status.gateway_active = false;
         status.last_error = None;
     }
@@ -77,24 +176,36 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
     let dpi_enabled = settings.dpi_enabled;
     let gateway_requested = settings.gateway_requested();
 
-    let mut byedpi_port = 0u16;
+    let mut byedpi_ports: HashMap<String, u16> = HashMap::new();
     if dpi_enabled {
-        match start_byedpi(&ctx.data_dir, &file).await {
-            Ok((child, port)) => {
-                *ctx.byedpi.lock().await = Some(child);
-                byedpi_port = port;
-            }
-            Err(error) => {
-                let message = format!("ByeDPI: {error:#}");
-                crate::logging::log(&message);
-                errors.push(message);
+        let strategies = dpi_strategies_needed(st, &file);
+        let mut next_port = BYEDPI_DEFAULT_PORT;
+        let mut children: Vec<(String, Child)> = Vec::new();
+        for strategy in strategies {
+            match start_byedpi(&ctx.data_dir, &file, &strategy, next_port).await {
+                Ok((child, port)) => {
+                    next_port = port.saturating_add(1);
+                    byedpi_ports.insert(strategy.clone(), port);
+                    children.push((strategy, child));
+                }
+                Err(error) => {
+                    let message = format!("ByeDPI ({strategy}): {error:#}");
+                    crate::logging::log(&message);
+                    errors.push(message);
+                }
             }
         }
+        *ctx.byedpi.lock().await = children;
     }
     {
         let mut status = ctx.status.lock().unwrap_or_else(|e| e.into_inner());
-        status.byedpi_running = byedpi_port > 0;
-        status.byedpi_port = byedpi_port;
+        status.byedpi_running = !byedpi_ports.is_empty();
+        status.byedpi_port = byedpi_ports
+            .get(&file.settings.dpi_strategy)
+            .copied()
+            .or_else(|| byedpi_ports.values().copied().min())
+            .unwrap_or(0);
+        status.byedpi_ports = byedpi_ports.clone();
     }
 
     // 2) Конфиг Xray и запуск движка. Единая модель: VPN и DPI — независимые
@@ -115,7 +226,9 @@ pub async fn apply(ctx: &Arc<RouterContext>, st: &Arc<AppState>) -> Result<()> {
             }
         }
         if !vpn_applied {
-            if let Err(error) = apply_direct_config(ctx, st, dpi_enabled && byedpi_port > 0).await {
+            if let Err(error) =
+                apply_direct_config(ctx, st, dpi_enabled && !byedpi_ports.is_empty()).await
+            {
                 let message = format!("Xray direct/DPI: {error:#}");
                 crate::logging::log(&message);
                 errors.push(message);
@@ -261,7 +374,8 @@ async fn apply_vpn_config(
         if !st.wg.restart_and_wait().await {
             bail!("wireproxy не запустился");
         }
-        let config = xray_config::build_wireproxy_vpn_config(&st.store, settings, ctx.byedpi_port());
+        let config =
+            xray_config::build_wireproxy_vpn_config(&st.store, settings, &ctx.byedpi_ports());
         write_xray_config(&st.dir, &config)?;
         let _ = st.xr.restart_and_wait().await;
         return Ok(true);
@@ -274,12 +388,13 @@ async fn apply_direct_config(
     st: &Arc<AppState>,
     dpi_available: bool,
 ) -> Result<()> {
-    let byedpi_port = ctx.byedpi_port();
-    let config = xray_config::build_direct_config(
-        &st.store,
-        byedpi_port,
-        dpi_available && byedpi_port.is_some(),
-    );
+    let file = ctx.file_snapshot();
+    let ports = if dpi_available {
+        ctx.byedpi_ports()
+    } else {
+        HashMap::new()
+    };
+    let config = xray_config::build_direct_config(&st.store, &ports, &file.settings.dpi_strategy);
     write_xray_config(&st.dir, &config)?;
     let _ = st.xr.restart_and_wait().await;
     Ok(())
@@ -329,14 +444,15 @@ async fn wait_xray_ready(dir: &Path) -> bool {
 async fn start_byedpi(
     data_dir: &Path,
     file: &RouterFileState,
+    strategy: &str,
+    preferred_port: u16,
 ) -> Result<(Child, u16)> {
     ensure_ciadpi(data_dir).await?;
-    let port = pick_free_port(BYEDPI_DEFAULT_PORT);
-    let tokens = super::strategies::args_for(file, &file.settings.dpi_strategy);
+    let port = pick_free_port(preferred_port);
+    let tokens = super::strategies::args_for(file, strategy);
     let log = open_log(data_dir, "byedpi.log")?;
     crate::logging::log(format!(
-        "router: запускаю ciadpi :{port} стратегия {}",
-        file.settings.dpi_strategy
+        "router: запускаю ciadpi :{port} стратегия {strategy}"
     ));
     let mut cmd = Command::new("./ciadpi");
     cmd.current_dir(bin_dir(data_dir))
@@ -362,8 +478,12 @@ async fn start_byedpi(
     Ok((child, port))
 }
 
-async fn stop_byedpi(slot: &tokio::sync::Mutex<Option<Child>>) {
-    if let Some(mut child) = slot.lock().await.take() {
+async fn stop_byedpi(slot: &tokio::sync::Mutex<Vec<(String, Child)>>) {
+    let children = {
+        let mut guard = slot.lock().await;
+        std::mem::take(&mut *guard)
+    };
+    for (_strategy, mut child) in children {
         let alive = matches!(child.try_wait(), Ok(None));
         #[cfg(unix)]
         if alive {
