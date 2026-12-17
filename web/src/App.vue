@@ -26,6 +26,7 @@ const vpnActive = computed(
 )
 const docsOpen = ref(false)
 const statusOpen = ref(false)
+const routerMode = !!window.__WPC_ROUTER__
 const firstRunOpen = ref(false)
 const firstRunDismissed = ref(false)
 const refreshing = ref(false)
@@ -50,10 +51,13 @@ const tabs = computed(() => {
   const plugins = data?.plugins || {}
   const items = [
     { label: 'Обзор', to: '/overview' },
+  ]
+  if (routerMode) items.push({ label: 'Роутер', to: '/router' })
+  items.push(
     { label: 'Каналы', to: '/channels' },
     { label: 'Сайты', to: '/sites' },
     { label: 'Маршрутизация', to: '/routing' },
-  ]
+  )
   if (plugins.telegram) items.push({ label: 'Telegram', to: '/telegram' })
   if (plugins.zapret && data?.zapret?.supported) items.push({ label: 'Обход DPI', to: '/dpi' })
   if (plugins.localDomains) items.push({ label: 'Локальные домены', to: '/domains/local' })
@@ -71,7 +75,7 @@ watchEffect(() => {
   if (statusQuery.data.value) {
     store.status = statusQuery.data.value
     const data = statusQuery.data.value
-    if (!simpleMode.value && !data.onboardingDone && !firstRunDismissed.value) {
+    if (!routerMode && !simpleMode.value && !data.onboardingDone && !firstRunDismissed.value) {
       if (data.plugins?.localDomains) {
         // Плагин уже включён — мастер первого запуска не нужен.
         firstRunDismissed.value = true
@@ -184,7 +188,7 @@ onUnmounted(() => {
           <ShieldCheck class="h-5 w-5" />
         </div>
         <div class="min-w-0">
-          <h1 class="text-lg font-semibold leading-tight">wireproxy-control</h1>
+          <h1 class="text-lg font-semibold leading-tight">{{ routerMode ? 'wireproxy-router' : 'wireproxy-control' }}</h1>
           <p class="text-xs text-muted-foreground">
             {{ simpleMode ? 'Простое подключение к VPN' : 'WireGuard + Xray · умная маршрутизация по доменам' }}
           </p>
@@ -274,7 +278,7 @@ onUnmounted(() => {
     <DocsDialog :open="docsOpen" @close="closeDocs" />
     <StatusDialog v-if="s" :open="statusOpen" :s="s" @close="statusOpen = false" />
     <PluginSetupDialog
-      v-if="s && !simpleMode"
+      v-if="s && !simpleMode && !routerMode"
       :open="firstRunOpen"
       :s="s"
       first-run

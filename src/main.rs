@@ -15,41 +15,9 @@
 #![allow(dead_code)] // временно на время переноса (M0→M6): модули подключаются поэтапно
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use wireproxy_control::{api, autostart, backup, install, local_hosts, local_tls, logging, mcp, paths, shell, single_instance, state, update, vless, wlog, zapret};
 
-mod api;
-mod autostart;
-mod backup;
-mod config_auto;
-mod engines;
-mod install;
-mod lists;
-mod local_hosts;
-mod local_tls;
-mod logging;
-#[cfg(target_os = "macos")]
-mod macos;
-mod mcp;
-mod net;
-mod paths;
-mod route_auto;
-mod routing;
-mod settings;
-mod shell;
-mod simple;
-mod single_instance;
-mod site_check;
-mod state;
-mod storage;
-mod store;
-mod systemproxy;
-mod telegram;
-#[cfg(any(windows, target_os = "macos"))]
-mod tray;
-mod trust_status;
-mod update;
-mod vless;
-mod zapret;
+use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -206,7 +174,7 @@ fn run_manager(dir: PathBuf, panel_port: u16, no_tray: bool, hidden: bool) -> an
             }
             #[cfg(target_os = "macos")]
             if !reachable {
-                crate::macos::show_alert(
+                wireproxy_control::macos::show_alert(
                     "wireproxy-control уже запущен, но панель не отвечает.\n\
                      Завершите старый процесс wireproxy-control в «Мониторинге системы» \
                      или перезагрузите Mac и запустите приложение снова.",
@@ -224,7 +192,7 @@ fn run_manager(dir: PathBuf, panel_port: u16, no_tray: bool, hidden: bool) -> an
     std::env::set_current_dir(&dir).map_err(|e| {
         anyhow::anyhow!("не удалось перейти в каталог данных {}: {e}", dir.display())
     })?;
-    crate::vless::pool::cleanup_test_processes();
+    vless::pool::cleanup_test_processes();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -260,12 +228,12 @@ fn run_manager(dir: PathBuf, panel_port: u16, no_tray: bool, hidden: bool) -> an
                     wlog!("менеджер остановлен: {e:#}");
                 }
             });
-            return match tray::run(tray_state, handle) {
+            return match wireproxy_control::tray::run(tray_state, handle) {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     wlog!("трей недоступен: {e:#}; продолжаем без трея");
                     #[cfg(target_os = "macos")]
-                    crate::macos::show_alert(&format!(
+                    wireproxy_control::macos::show_alert(&format!(
                         "Не удалось создать иконку в menu bar: {e:#}"
                     ));
                     loop {

@@ -113,6 +113,7 @@ enum Cmd {
 pub struct Engine {
     tx: mpsc::Sender<Cmd>,
     running: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -123,6 +124,8 @@ impl Engine {
         let (tx, mut rx) = mpsc::channel::<Cmd>(8);
         let running = Arc::new(AtomicBool::new(false));
         let running_task = running.clone();
+        let pending = Arc::new(AtomicBool::new(false));
+        let pending_task = pending.clone();
         tokio::spawn(async move {
             let mut desired = false; // «процесс должен работать»
             let mut stopping = false;
@@ -131,7 +134,9 @@ impl Engine {
                     match spawn_engine(kind) {
                         Ok(mut child) => {
                             running_task.store(true, Ordering::SeqCst);
+                            pending_task.store(false, Ordering::SeqCst);
                             let mut should_stop = false;
+                            let mut restarted = false;
                             loop {
                                 tokio::select! {
                                     status = child.wait() => {
@@ -150,6 +155,7 @@ impl Engine {
                                             Some(Cmd::Restart) => {
                                                 desired = true;
                                                 should_stop = true;
+                                                restarted = true;
                                             }
                                             Some(Cmd::Shutdown) | None => {
                                                 stopping = true;
@@ -169,7 +175,7 @@ impl Engine {
                             if stopping {
                                 break;
                             }
-                            if desired {
+                            if desired && !restarted {
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                             }
                             continue;
@@ -177,6 +183,7 @@ impl Engine {
                         Err(e) => {
                             // движок отсутствует/не запустился: не спамим, ждём команду
                             wlog!("{}: не удалось запустить — {e:#}", kind.label());
+                            pending_task.store(false, Ordering::SeqCst);
                             desired = false;
                             continue;
                         }
@@ -184,13 +191,20 @@ impl Engine {
                 }
                 match rx.recv().await {
                     Some(Cmd::Start) | Some(Cmd::Restart) => desired = true,
-                    Some(Cmd::Stop) => desired = false,
-                    Some(Cmd::Shutdown) | None => break,
+                    Some(Cmd::Stop) => {
+                        desired = false;
+                        pending_task.store(false, Ordering::SeqCst);
+                    }
+                    Some(Cmd::Shutdown) | None => {
+                        pending_task.store(false, Ordering::SeqCst);
+                        break;
+                    }
                 }
             }
             running_task.store(false, Ordering::SeqCst);
+            pending_task.store(false, Ordering::SeqCst);
         });
-        Self { tx, running }
+        Self { tx, running, pending }
     }
 
     pub fn start(&self) {
@@ -202,7 +216,10 @@ impl Engine {
     }
 
     pub fn restart(&self) {
-        let _ = self.tx.try_send(Cmd::Restart);
+        self.pending.store(true, Ordering::SeqCst);
+        if self.tx.try_send(Cmd::Restart).is_err() {
+            self.pending.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -211,6 +228,22 @@ impl Engine {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    /// Перезапускает движок и ждёт, пока супервизор обработает команду.
+    pub async fn restart_and_wait(&self) -> bool {
+        self.restart();
+        for _ in 0..120 {
+            if !self.is_pending() {
+                return self.is_running();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.is_running()
     }
 }
 

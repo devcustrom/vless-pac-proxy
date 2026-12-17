@@ -87,7 +87,13 @@ pub fn status_json(st: &AppState) -> Value {
         "platform": std::env::consts::OS,
         "sidecarPath": sidecar_path(&st.dir).file_name().and_then(|n| n.to_str()).unwrap_or("tgws-proxy"),
         "pid": pid,
-        "host": settings.telegram_host,
+        "host": if crate::router::is_active() {
+            crate::router::context()
+                .map(|ctx| ctx.file_snapshot().settings.lan_ip)
+                .unwrap_or_else(|| settings.telegram_host.clone())
+        } else {
+            settings.telegram_host.clone()
+        },
         "port": settings.telegram_port,
         "secretMasked": if secret_ok { Some(mask_secret(&settings.telegram_secret)) } else { None },
         "secretConfigured": secret_ok,

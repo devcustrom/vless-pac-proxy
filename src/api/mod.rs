@@ -54,11 +54,11 @@ async fn shutdown_signal() {
 /// Собранный фронтенд (Vue + Tailwind + shadcn): `npm --prefix web run build`.
 static UI: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web/dist");
 
-pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
-    let panel_port = state.panel_port;
+pub async fn start_services(state: Arc<AppState>) {
     let test_mode = std::env::var_os("WPC_TEST_MODE").is_some();
     wlog!(
-        "панель: http://127.0.0.1:{panel_port}/  |  умный прокси: 127.0.0.1:{}",
+        "панель: http://127.0.0.1:{}/  |  умный прокси: 127.0.0.1:{}",
+        state.panel_port,
         smart_proxy_port()
     );
 
@@ -121,18 +121,12 @@ pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
         spawn_health_probes(state.clone());
     }
 
-    {
-        let st = state.clone();
-        tokio::spawn(async move {
-            shutdown_signal().await;
-            wlog!("завершение по сигналу");
-            cleanup(&st);
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            std::process::exit(0);
-        });
-    }
 
-    let app = Router::new()
+}
+
+/// Полный набор desktop API и встроенной Vue-панели.
+pub fn app(state: Arc<AppState>) -> Router {
+let app = Router::new()
         .route("/", get(index))
         .route("/api/status", get(status))
         .route("/proxy.pac", get(pac))
@@ -196,7 +190,25 @@ pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
         .with_state(state.clone())
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), guard));
+    app
+}
 
+pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
+    let panel_port = state.panel_port;
+    start_services(state.clone()).await;
+
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            wlog!("завершение по сигналу");
+            cleanup(&st);
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            std::process::exit(0);
+        });
+    }
+
+    let app = app(state.clone());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", panel_port)).await?;
     crate::paths::write_panel_port(&state.dir, panel_port);
     if state.interactive {
@@ -714,8 +726,15 @@ async fn telegram_link(State(st): State<Arc<AppState>>) -> Response {
         )
             .into_response();
     }
+    let link_host = if crate::router::is_active() {
+        crate::router::context()
+            .map(|ctx| ctx.file_snapshot().settings.lan_ip)
+            .unwrap_or_else(|| settings.telegram_host.clone())
+    } else {
+        settings.telegram_host.clone()
+    };
     match crate::telegram::link::build_link(
-        &settings.telegram_host,
+        &link_host,
         settings.telegram_port,
         &settings.telegram_secret,
         &settings.telegram_fake_tls,
@@ -1697,7 +1716,8 @@ async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Res
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let mut allowed = host == format!("127.0.0.1:{}", st.panel_port)
+    let mut allowed = crate::router::is_active()
+        || host == format!("127.0.0.1:{}", st.panel_port)
         || host == format!("localhost:{}", st.panel_port);
     if !allowed {
         // домены, указывающие на панель (из плагина локальных домменов)
@@ -1768,7 +1788,14 @@ fn serve_ui(path: &str) -> Response {
             (header::CONTENT_TYPE, content_type(path)),
             (header::CACHE_CONTROL, cache),
         ],
-        file.contents().to_vec(),
+        {
+            let bytes = file.contents();
+            if path == "index.html" && crate::router::is_active() {
+                crate::router::inject_ui_flag(bytes)
+            } else {
+                bytes.to_vec()
+            }
+        },
     )
         .into_response()
 }
@@ -2002,6 +2029,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "smartProxyReady": st
             .smart_proxy_ready
             .load(std::sync::atomic::Ordering::SeqCst),
+        "smartProxyPort": smart_proxy_port(),
         "extra": extra,
         "directDomains": direct_domains,
         "vpnOnly": vpn_only,
@@ -2009,6 +2037,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "checks": checks,
         "visited": visited,
         "visitedTotal": visited_total,
+        "router": if crate::router::is_active() { crate::router::status_json(&st) } else { Value::Null },
     }))
 }
 

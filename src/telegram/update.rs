@@ -60,6 +60,7 @@ pub fn platform_key() -> &'static str {
         ("windows", "x86_64") => "windows-x64",
         ("macos", "x86_64") => "macos-x64",
         ("macos", "aarch64") => "macos-arm64",
+        ("linux", "aarch64") => "linux-arm64",
         _ => "unsupported",
     }
 }
@@ -346,6 +347,10 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(8)).await;
         loop {
+            if platform_key() == "unsupported" {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                continue;
+            }
             let settings = state.settings_snapshot();
             if settings.telegram_enabled && settings.telegram_auto_update {
                 if let Err(e) = check_and_update(&state, false).await {

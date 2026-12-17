@@ -197,7 +197,7 @@ async function setChannel(channel, enabled) {
             {{ s.systemProxy?.enabled ? 'включён: ' + (s.systemProxy?.value || '') : 'выключен' }}
           </div>
           <div v-if="!smartReady" class="text-xs text-destructive">
-            умный прокси не слушает 127.0.0.1:8081 — порт занят?
+            умный прокси не слушает 127.0.0.1:{{ s.smartProxyPort || 8081 }} — порт занят?
           </div>
         </div>
         <Switch

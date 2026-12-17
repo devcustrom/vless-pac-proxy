@@ -24,7 +24,7 @@ pub async fn run(listener: TcpListener, user: String, password: String) {
                 let state = state.clone();
                 tokio::spawn(async move {
                     if let Err(error) = handle_client(stream, state).await {
-                        crate::log_line(&format!("web-proxy: {error:#}"));
+                        crate::logging::log(format!("web-proxy: {error:#}"));
                     }
                 });
             }

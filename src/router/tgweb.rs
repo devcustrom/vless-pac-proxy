@@ -77,14 +77,14 @@ async fn ws_proxy(
     let tcp = match tokio::net::TcpStream::connect((TG_WEB_IP, 443)).await {
         Ok(stream) => stream,
         Err(error) => {
-            crate::log_line(&format!("Telegram Web WS connect: {error}"));
+            crate::logging::log(format!("Telegram Web WS connect: {error}"));
             return (StatusCode::BAD_GATEWAY, "telegram websocket unavailable").into_response();
         }
     };
     let upstream = match client_async_tls_with_config(request, tcp, None, None).await {
         Ok((stream, _)) => stream,
         Err(error) => {
-            crate::log_line(&format!("Telegram Web WS: {host}: {error}"));
+            crate::logging::log(format!("Telegram Web WS: {host}: {error}"));
             return (StatusCode::BAD_GATEWAY, "telegram websocket unavailable").into_response();
         }
     };
@@ -196,7 +196,7 @@ async fn http_proxy(
     let upstream = match request.body(body).send().await {
         Ok(response) => response,
         Err(error) => {
-            crate::log_line(&format!("Telegram Web HTTP: {error}"));
+            crate::logging::log(format!("Telegram Web HTTP: {error}"));
             return (StatusCode::BAD_GATEWAY, "telegram unavailable").into_response();
         }
     };

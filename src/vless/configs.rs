@@ -383,6 +383,7 @@ fn write_active_from_store(store: &crate::store::Store, dir: &Path, slug: &str) 
         }
     }
     config = render_with_pins(store, slug, &config)?;
+    crate::router::augment_xray_config(store, &mut config);
     write_active_if_changed(dir, &config)
 }
 
@@ -689,6 +690,11 @@ pub fn materialize_active(store: &crate::store::Store, dir: &Path) -> Result<()>
             let _ = std::fs::remove_file(dir.join("xray-config.json"));
         }
     } else {
+        let fallback = json!({});
+        let mut config = fallback;
+        if crate::router::materialize_without_profile(store, dir, &mut config) {
+            return Ok(());
+        }
         let _ = std::fs::remove_file(dir.join("xray-config.json"));
     }
     Ok(())

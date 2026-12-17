@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use crate::engines::{ensure_engine, EngineKind};
-use crate::state::{random_hex, StoredState, Strategy};
+use crate::router::engines::ensure_ciadpi;
+use crate::router::state::{random_hex, RouterFileState, Strategy};
 
 pub const YT_NEW_FIX: &str =
     "-d1 -s1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1";
@@ -52,7 +52,7 @@ pub fn builtin_strategies() -> Vec<Strategy> {
     ]
 }
 
-pub fn ensure_builtins(state: &mut StoredState) {
+pub fn ensure_builtins(state: &mut RouterFileState) {
     for builtin in builtin_strategies() {
         if !state.strategies.iter().any(|s| s.id == builtin.id) {
             state.strategies.push(builtin);
@@ -105,7 +105,7 @@ pub fn parse_args(raw: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn args_for(state: &StoredState, id: &str) -> Vec<String> {
+pub fn args_for(state: &RouterFileState, id: &str) -> Vec<String> {
     if id == "light" {
         return parse_args("--disorder 1");
     }
@@ -130,7 +130,7 @@ pub fn args_for(state: &StoredState, id: &str) -> Vec<String> {
     parse_args(YT_NEW_FIX)
 }
 
-pub fn strategy_name(state: &StoredState, id: &str) -> String {
+pub fn strategy_name(state: &RouterFileState, id: &str) -> String {
     if id == "medium" {
         return "strategy-yt-new-fix".into();
     }
@@ -145,7 +145,7 @@ pub fn strategy_name(state: &StoredState, id: &str) -> String {
 pub async fn refresh_strategies() -> Result<Vec<Strategy>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent(format!("wireproxy-router/{}", crate::state::APP_VERSION))
+        .user_agent(format!("wireproxy-router/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
     let index_text = client
         .get(INDEX_URL)
@@ -221,7 +221,7 @@ pub async fn test_strategies(
     strategies: Vec<Strategy>,
     concurrency: usize,
 ) -> Vec<StrategyTestResult> {
-    let binary = match ensure_engine(data_dir, EngineKind::ByeDpi).await {
+    let binary = match ensure_ciadpi(data_dir).await {
         Ok(path) => path,
         Err(error) => {
             return strategies
@@ -275,14 +275,19 @@ async fn test_one(
         Ok(file) => file,
         Err(error) => return (None, Some(format!("лог: {error}"))),
     };
-    let mut child = match tokio::process::Command::new(binary)
-        .arg("--ip")
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg("--ip")
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
         .arg("-x")
         .arg("0")
-        .args(&tokens)
+        .args(&tokens);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let mut child = match cmd
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::null())
         .spawn()

@@ -140,8 +140,11 @@ pub fn order_for(settings: &Settings) -> Result<Vec<String>> {
 
 impl TelegramConfig {
     pub fn from_settings(settings: &Settings, panel_port: u16) -> Result<Self> {
-        if settings.telegram_host != "127.0.0.1" {
-            bail!("Telegram-прокси в v1 слушает только 127.0.0.1");
+        let host = settings.telegram_host.trim();
+        let host_allowed = host == "127.0.0.1"
+            || (crate::router::is_active() && host == "0.0.0.0");
+        if !host_allowed {
+            bail!("Telegram-прокси слушает только 127.0.0.1 (или 0.0.0.0 в router-режиме)");
         }
         if settings.telegram_port == 0 || reserved_port(settings.telegram_port, panel_port) {
             bail!(
@@ -174,7 +177,7 @@ impl TelegramConfig {
         // CF-fallback включён всегда: sidecar пробует до трёх CF-доменов
         // по HTTP/80, и только потом переходит на TCP/VPN.
         Ok(Self {
-            host: "127.0.0.1".to_string(),
+            host: host.to_string(),
             port: settings.telegram_port,
             secret: settings.telegram_secret.clone(),
             dc_redirects,

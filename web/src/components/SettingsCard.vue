@@ -53,7 +53,7 @@ const zapretLoading = computed(() => zapretAction.isLoading.value)
 const core = computed(() => [
   {
     name: 'Умный прокси',
-    description: 'Маршрутизация по доменам на 127.0.0.1:8081, списки и PAC.',
+    description: `Маршрутизация по доменам на 127.0.0.1:${props.s?.smartProxyPort || 8081}, списки и PAC.`,
   },
   {
     name: 'Списки доменов',

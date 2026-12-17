@@ -2,7 +2,7 @@ import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import { PiniaColada } from '@pinia/colada'
 import App from './App.vue'
-import RouterApp from './RouterApp.vue'
+import RouterGate from './RouterGate.vue'
 import { createAppRouter } from './router'
 import './style.css'
 
@@ -11,7 +11,7 @@ const applyTheme = () => document.documentElement.classList.toggle('dark', dark.
 applyTheme()
 dark.addEventListener?.('change', applyTheme)
 
-const Root = window.__WPR_ROUTER__ ? RouterApp : App
+const Root = window.__WPC_ROUTER__ ? RouterGate : App
 const app = createApp(Root)
 app.use(createPinia())
 app.use(createAppRouter())

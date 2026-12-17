@@ -25,7 +25,7 @@ impl DnsServer {
     pub fn new(config: Arc<RwLock<DnsConfig>>) -> Result<Self> {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(5))
-            .user_agent(format!("wireproxy-router/{}", crate::state::APP_VERSION))
+            .user_agent(format!("wireproxy-router/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self { client, config })
     }
@@ -63,7 +63,7 @@ impl DnsServer {
             let listener = match TcpListener::bind(addr).await {
                 Ok(listener) => listener,
                 Err(error) => {
-                    crate::log_line(&format!("DNS TCP bind {addr}: {error}"));
+                    crate::logging::log(format!("DNS TCP bind {addr}: {error}"));
                     return;
                 }
             };
@@ -99,7 +99,7 @@ impl DnsServer {
         match self.resolve_doh(query).await {
             Ok(response) => Ok(response),
             Err(error) => {
-                crate::log_line(&format!("DNS DoH failed: {error:#}"));
+                crate::logging::log(format!("DNS DoH failed: {error:#}"));
                 Ok(servfail(query))
             }
         }

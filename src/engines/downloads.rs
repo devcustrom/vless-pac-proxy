@@ -80,6 +80,20 @@ fn asset(kind: EngineKind) -> Result<Asset> {
             "xray",
             &["geoip.dat", "geosite.dat", "LICENSE"],
         )),
+        (EngineKind::Wireproxy, "linux", "aarch64") => Ok(build(
+            format!("{WIREPROXY_BASE}/{WIREPROXY_VERSION}/wireproxy_linux_arm64.tar.gz"),
+            "370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6",
+            Archive::TarGz,
+            "wireproxy",
+            &[],
+        )),
+        (EngineKind::Xray, "linux", "aarch64") => Ok(build(
+            format!("{XRAY_BASE}/{XRAY_VERSION}/Xray-linux-arm64-v8a.zip"),
+            "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
+            Archive::Zip,
+            "xray",
+            &["geoip.dat", "geosite.dat", "LICENSE"],
+        )),
         (EngineKind::Xray, "macos", "aarch64") => Ok(build(
             format!("{XRAY_BASE}/{XRAY_VERSION}/Xray-macos-arm64-v8a.zip"),
             "233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26",
@@ -88,7 +102,7 @@ fn asset(kind: EngineKind) -> Result<Asset> {
             &["geoip.dat", "geosite.dat", "LICENSE"],
         )),
         _ => bail!(
-            "нет сборки {} для {os}/{arch} — поддерживаются Windows x64 и macOS x64/arm64",
+            "нет сборки {} для {os}/{arch}",
             kind.label()
         ),
     }
