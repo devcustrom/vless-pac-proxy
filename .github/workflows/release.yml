@@ -232,6 +232,64 @@ jobs:
           name: sidecar-macos-x64
           path: tgws-proxy-macos-x64
 
+  sidecar-linux-arm64:
+    needs: preflight
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Сборка headless sidecar
+        run: bash sidecar/tgws/build.sh
+      - name: Упаковка
+        run: |
+          cp sidecar/tgws/dist/tgws-proxy tgws-proxy-linux-arm64
+          chmod +x tgws-proxy-linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-linux-arm64
+          path: tgws-proxy-linux-arm64
+
+  router-arm64:
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Фронтенд
+        working-directory: web
+        run: npm ci && npm run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: router -> target
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked --version 0.25.0
+      - name: Сборка router (aarch64 musl)
+        run: cargo zigbuild --manifest-path router/Cargo.toml --target aarch64-unknown-linux-musl --release
+      - name: Упаковка router
+        run: |
+          set -euo pipefail
+          VERSION=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          mkdir -p release-assets
+          bash router/install/build-package.sh "$VERSION" \
+            router/target/aarch64-unknown-linux-musl/release/wireproxy-router release-assets
+          ls -lh release-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: router-arm64
+          path: release-assets/*
+
   android:
     needs: preflight
     if: startsWith(github.ref, 'refs/tags/') && needs.preflight.outputs.android_enabled == 'true'
@@ -304,6 +362,8 @@ jobs:
         sidecar-windows,
         sidecar-macos-arm64,
         sidecar-macos-x64,
+        sidecar-linux-arm64,
+        router-arm64,
         android,
       ]
     # Android is optional: if its signing secrets are absent or the APK build
@@ -314,7 +374,9 @@ jobs:
       needs.macos.result == 'success' &&
       needs.sidecar-windows.result == 'success' &&
       needs.sidecar-macos-arm64.result == 'success' &&
-      needs.sidecar-macos-x64.result == 'success'
+      needs.sidecar-macos-x64.result == 'success' &&
+      needs.sidecar-linux-arm64.result == 'success' &&
+      needs.router-arm64.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -333,6 +395,7 @@ jobs:
               'windows-x64': ('artifacts/sidecar-windows/tgws-proxy-windows-x64.exe', 'tgws-proxy-windows-x64.exe'),
               'macos-arm64': ('artifacts/sidecar-macos-arm64/tgws-proxy-macos-arm64', 'tgws-proxy-macos-arm64'),
               'macos-x64': ('artifacts/sidecar-macos-x64/tgws-proxy-macos-x64', 'tgws-proxy-macos-x64'),
+              'linux-arm64': ('artifacts/sidecar-linux-arm64/tgws-proxy-linux-arm64', 'tgws-proxy-linux-arm64'),
           }
           assets = {}
           for key, (path, asset) in names.items():
@@ -356,7 +419,11 @@ jobs:
           cp artifacts/sidecar-windows/tgws-proxy-windows-x64.exe release-assets/
           cp artifacts/sidecar-macos-arm64/tgws-proxy-macos-arm64 release-assets/
           cp artifacts/sidecar-macos-x64/tgws-proxy-macos-x64 release-assets/
+          cp artifacts/sidecar-linux-arm64/tgws-proxy-linux-arm64 release-assets/
           cp artifacts/tgws-manifest.json release-assets/
+          if [ -d artifacts/router-arm64 ]; then
+            cp artifacts/router-arm64/* release-assets/
+          fi
           if [ -f artifacts/android/wireproxy-control-android.apk ]; then
             cp artifacts/android/wireproxy-control-android.apk release-assets/
             cp artifacts/android/wireproxy-control-android.apk.sha256 release-assets/
