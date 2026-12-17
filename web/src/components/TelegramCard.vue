@@ -16,6 +16,7 @@ import Switch from '@/components/ui/Switch.vue'
 const props = defineProps({ s: { type: Object, required: true } })
 
 const t = computed(() => props.s.telegram || {})
+const routerMode = !!window.__WPC_ROUTER__
 const enabled = computed(() => !!props.s.plugins?.telegram)
 const running = computed(() => !!t.value.running)
 const installed = computed(() => !!t.value.installed)
@@ -353,6 +354,13 @@ async function openLink() {
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
+        <RouterLink
+          v-if="routerMode && running"
+          to="/tg-lan"
+          class="inline-flex h-8 items-center gap-2 rounded-md border border-input bg-background px-3 text-xs font-medium hover:bg-accent"
+        >
+          QR-страница tg.lan
+        </RouterLink>
         <Button
           v-if="running"
           size="sm"

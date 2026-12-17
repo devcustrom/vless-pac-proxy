@@ -12,9 +12,10 @@ use super::runtime::TG_PAGE_PORT;
 
 const HEAD_LIMIT: usize = 65536;
 
-pub fn telegram_page_html(st: &Arc<AppState>) -> String {
+pub(crate) fn telegram_page_data(st: &Arc<AppState>) -> serde_json::Value {
+    use serde_json::json;
     let Some(ctx) = crate::router::context() else {
-        return "router mode disabled".into();
+        return json!({ "running": false, "enabled": false, "error": "router mode disabled" });
     };
     let file = ctx.file_snapshot();
     let settings = st.settings_snapshot();
@@ -25,27 +26,18 @@ pub fn telegram_page_html(st: &Arc<AppState>) -> String {
         settings.telegram_port
     };
     let running = status.tgws_running && settings.telegram_enabled;
-    let domain_label = st
+    let domains = st
         .local_domains
         .lock()
-        .ok()
-        .and_then(|list| {
-            list.iter()
-                .find(|item| item.port == TG_PAGE_PORT)
-                .map(|item| item.domain.clone())
-        })
+        .map(|list| list.clone())
+        .unwrap_or_default();
+    let telegram_domain = domains
+        .iter()
+        .find(|item| item.port == TG_PAGE_PORT)
+        .map(|item| item.domain.clone());
+    let domain_label = telegram_domain
+        .clone()
         .unwrap_or_else(|| file.settings.effective_local_ip());
-    let domain = html_escape(&domain_label);
-    let lan_ip = html_escape(&file.settings.lan_ip);
-    if !running {
-        return format!(
-            r#"<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Telegram-прокси · {domain}</title>
-<style>body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}}main{{max-width:460px;background:#171a21;border:1px solid #2b303a;border-radius:20px;padding:28px;text-align:center}}p{{color:#9aa4b2;line-height:1.5}}</style></head>
-<body><main><h1>Telegram-прокси выключен</h1><p>Откройте панель Wireproxy Router на {lan_ip} и включите Telegram-прокси.</p></main></body></html>"#
-        );
-    }
     let link = crate::telegram::link::build_link(
         file.settings.lan_ip.trim(),
         port,
@@ -64,9 +56,44 @@ pub fn telegram_page_html(st: &Arc<AppState>) -> String {
     } else {
         link.clone()
     };
-    let escaped_link = html_escape(&link);
-    let escaped_universal = html_escape(&universal);
-    let qr = qr_svg(&universal)
+    let qr_svg = qr_svg(&universal);
+    let domain_url = telegram_domain
+        .as_ref()
+        .map(|domain| format!("http://{domain}"));
+    json!({
+        "running": running,
+        "enabled": settings.telegram_enabled,
+        "host": file.settings.lan_ip.trim(),
+        "port": port,
+        "domain": telegram_domain,
+        "domainLabel": domain_label,
+        "domainUrl": domain_url,
+        "ipUrl": format!("http://{}", file.settings.effective_local_ip()),
+        "link": link,
+        "universalLink": universal,
+        "qrSvg": qr_svg,
+    })
+}
+
+pub fn telegram_page_html(st: &Arc<AppState>) -> String {
+    let data = telegram_page_data(st);
+    let running = data["running"].as_bool().unwrap_or(false);
+    let domain = html_escape(data["domainLabel"].as_str().unwrap_or(""));
+    let lan_ip = html_escape(data["host"].as_str().unwrap_or(""));
+    if !running {
+        return format!(
+            r#"<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Telegram-прокси · {domain}</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}}main{{max-width:460px;background:#171a21;border:1px solid #2b303a;border-radius:20px;padding:28px;text-align:center}}p{{color:#9aa4b2;line-height:1.5}}</style></head>
+<body><main><h1>Telegram-прокси выключен</h1><p>Откройте панель Wireproxy Router на {lan_ip} и включите Telegram-прокси.</p></main></body></html>"#
+        );
+    }
+    let escaped_link = html_escape(data["link"].as_str().unwrap_or(""));
+    let escaped_universal = html_escape(data["universalLink"].as_str().unwrap_or(""));
+    let port = data["port"].as_u64().unwrap_or(0);
+    let qr = data["qrSvg"]
+        .as_str()
         .map(|svg| format!(r#"<div class="qr">{svg}</div>"#))
         .unwrap_or_default();
     format!(

@@ -35,6 +35,13 @@ const routes = [
     meta: { title: 'Telegram', plugin: 'telegram' },
   },
   {
+    path: '/tg-lan',
+    alias: ['/tg', '/tg.lan'],
+    name: 'tg-lan',
+    component: () => import('./views/TgLanView.vue'),
+    meta: { title: 'Страница tg.lan' },
+  },
+  {
     path: '/dpi',
     name: 'dpi',
     component: () => import('./views/DpiView.vue'),

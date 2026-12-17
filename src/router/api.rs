@@ -31,6 +31,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/api/router/strategies/select", post(strategies_select))
         .route("/api/router/strategies/auto", post(strategies_auto))
         .route("/api/router/logs", get(logs_get))
+        .route("/api/router/telegram-page", get(telegram_page_get))
         .with_state(state)
 }
 
@@ -535,6 +536,10 @@ async fn strategies_auto(State(st): State<Arc<AppState>>) -> Response {
     let mut value = crate::router::status_json(&st);
     value["bestStrategy"] = json!(best.as_ref().map(|(id, _)| id));
     Json(value).into_response()
+}
+
+async fn telegram_page_get(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(crate::router::lan_page::telegram_page_data(&st))
 }
 
 async fn logs_get() -> Json<Value> {
