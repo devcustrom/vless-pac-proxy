@@ -211,13 +211,13 @@ async function toggleAutoAdd(value) {
 
   <Card
     title="Основное"
-    description="Автозапуск, идентификатор устройства и проверка сайтов."
+    :description="routerMode ? 'Идентификатор устройства и проверка сайтов.' : 'Автозапуск, идентификатор устройства и проверка сайтов.'"
   >
     <template #icon>
       <Power class="h-4 w-4 text-primary" />
     </template>
 
-    <div class="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-3">
+    <div v-if="!routerMode" class="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-3">
       <div class="min-w-0">
         <span class="text-sm font-medium">Запускать при входе</span>
         <p class="mt-1 text-xs text-muted-foreground">
