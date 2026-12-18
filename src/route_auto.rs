@@ -492,6 +492,7 @@ pub async fn check_domain_route(
                 }
                 if outcome.ok {
                     probes.dpi = Some(ProbeResult::new("200", 0));
+                    state.last_error = None;
                 } else {
                     probes.dpi = Some(ProbeResult::broken("000", 0));
                     if let Some(error) = outcome.error {
@@ -508,6 +509,7 @@ pub async fn check_domain_route(
                 }
                 if ok {
                     probes.dpi = Some(ProbeResult::new("200", 0));
+                    state.last_error = None;
                 } else {
                     probes.dpi = Some(ProbeResult::broken("000", 0));
                     state.last_error = Some("desktop DPI-проба не прошла".into());

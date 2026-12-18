@@ -425,6 +425,8 @@ async fn test_one(
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
+        .arg("-I")
+        .arg("0.0.0.0")
         .arg("-x")
         .arg("0")
         .args(&tokens);

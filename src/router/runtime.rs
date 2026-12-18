@@ -460,6 +460,11 @@ async fn start_byedpi(
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
+        // На роутере нет IPv6 default route, а ciadpi по умолчанию биндит
+        // исходящие на ::. Явный IPv4-bind (-I 0.0.0.0) заставляет резолвить
+        // и подключаться по IPv4, иначе доменные запросы падают/висят.
+        .arg("-I")
+        .arg("0.0.0.0")
         .arg("-x")
         .arg("0")
         .args(&tokens)
