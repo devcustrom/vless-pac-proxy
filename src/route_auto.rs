@@ -440,15 +440,42 @@ pub async fn check_domain_route(
     };
     let mut url_for_dpi: Option<url::Url> = None;
     let mut probe_error: Option<String> = None;
+    // Различаем «сервер реально не отвечает/заблокирован» и «проверка не
+    // состоялась» (DNS временно не ответил, URL не прошёл валидацию).
+    // Ошибка резолва/валидации не должна помечать домен как «напрямую не
+    // открывается» и запускать DPI/VPN-обход — иначе открытые сайты уходят
+    // в обход из-за разового сбоя DNS.
+    let mut probe_ready = false;
     match crate::probe_util::parse_probe_url(state.probe_url.as_deref(), &domain) {
-        Ok(url) => match crate::probe_util::validate_probe_url(&url).await {
-            Ok(()) => {
-                probes = probe_with_state(st, &domain, &url, &state).await;
-                url_for_dpi = Some(url);
+        Ok(url) => {
+            let mut validated = crate::probe_util::validate_probe_url(&url).await;
+            if validated.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                validated = crate::probe_util::validate_probe_url(&url).await;
             }
-            Err(error) => probe_error = Some(format!("{error:#}")),
-        },
+            match validated {
+                Ok(()) => {
+                    probes = probe_with_state(st, &domain, &url, &state).await;
+                    url_for_dpi = Some(url);
+                    probe_ready = true;
+                }
+                Err(error) => probe_error = Some(format!("{error:#}")),
+            }
+        }
         Err(error) => probe_error = Some(format!("{error:#}")),
+    }
+    if !probe_ready {
+        state.last_checked = now;
+        state.last_error = probe_error.clone();
+        if let Err(error) = st.store.save_domain_state(&state) {
+            wlog!("маршрут {domain}: сохранение состояния — {error:#}");
+        }
+        return Ok(DomainRouteOutcome {
+            state,
+            probes,
+            resolved: None,
+            decision: None,
+        });
     }
     let direct_ok = probes.direct.usable();
     if !state.direct_manual {
@@ -691,6 +718,13 @@ pub fn spawn_check_all(st: Arc<AppState>) {
     if !network_enabled() {
         return;
     }
+    // На роутере маршруты строятся из живых domainStates, а не из выбранного
+    // VPN-профиля. Полный перебор всех отслеживаемых доменов после смены
+    // активного Xray-конфига только перезапускает шлюз и грузит NanoPi;
+    // новые домены здесь проверяет site_check по DNS-посещениям.
+    if crate::router::is_active() {
+        return;
+    }
     tokio::spawn(async move {
         check_all(&st).await;
     });
@@ -732,6 +766,11 @@ async fn run_cycle(st: &Arc<AppState>) {
 }
 
 pub fn spawn_scheduler(st: Arc<AppState>) {
+    // На NanoPi периодическую автопроверку новых доменов ведёт site_check
+    // (по DNS-посещениям); общий route_auto-цикл нужен desktop-ядру.
+    if crate::router::is_active() {
+        return;
+    }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {

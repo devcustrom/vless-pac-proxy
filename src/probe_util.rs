@@ -86,7 +86,7 @@ pub fn response_usable(
     content_type: &str,
     expect: Option<&str>,
 ) -> bool {
-    if status == 0 || status >= 500 || status == 403 || status == 451 {
+    if status == 0 || status >= 500 {
         return false;
     }
     if let Some(expected) = expect.map(str::trim).filter(|v| !v.is_empty()) {
@@ -95,8 +95,15 @@ pub fn response_usable(
             .contains(&expected.to_lowercase());
     }
     if status >= 400 {
-        // 4xx (кроме 403/451) означает, что сервер доступен и ответил.
-        return true;
+        // Любой 4xx (включая 403/451) означает, что сервер доступен и
+        // ответил по прямому пути. Блокировкой считаем только явную
+        // HTML-заглушку с маркерами; анти-бот 403 не должен отправлять
+        // сайт в DPI/VPN-обход.
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        return !html_looks_blocked(body, content_type);
     }
     if body.trim().is_empty() {
         return false;

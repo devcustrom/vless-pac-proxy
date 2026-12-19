@@ -398,6 +398,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_domain_state(&self, domain: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM domain_states WHERE domain = ?1",
+            params![domain],
+        )?;
+        Ok(())
+    }
+
     pub fn local_domains(&self) -> Result<Vec<crate::net::local_proxy::LocalDomain>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

@@ -105,8 +105,10 @@ pub async fn probe_domain(
     .await;
 
     // 3) Свежий снапшот, чтобы не перетереть параллельные изменения
-    //    пользователя; обновляем только результаты стратегий и при
-    //    необходимости глобальный fallback.
+    //    пользователя; обновляем результаты стратегий. Глобальный
+    //    fallback здесь не меняем: выбранная под домен стратегия вернётся
+    //    в domain_states, а частые переключения глобальной стратегии
+    //    пересобирали бы пул ciadpi и перезапускали шлюз.
     let mut fresh = ctx.file_snapshot();
     let now = unix_now();
     let mut best: Option<(String, u64)> = None;
@@ -127,14 +129,8 @@ pub async fn probe_domain(
             }
         }
     }
-    if let Some((id, _)) = &best {
-        if fresh.settings.dpi_strategy != *id {
-            fresh.settings.dpi_strategy = id.clone();
-        }
-    }
     fresh.normalize();
     let _ = ctx.save_file(&fresh);
-    crate::router::notify_apply();
     match best {
         Some((id, _)) => DpiDomainProbe {
             ok: true,

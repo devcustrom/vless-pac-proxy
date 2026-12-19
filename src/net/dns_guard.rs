@@ -139,12 +139,31 @@ async fn resolve_with(host: &str, forbidden: fn(IpAddr) -> bool) -> Result<Vec<I
     if forbidden_hostname(host) {
         bail!("запрещённый хост: {host}");
     }
-    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
-        .await
-        .with_context(|| format!("не удалось разрешить {host}"))?
-        .map(|sa| sa.ip())
-        .collect();
+    // Один повтор на случай кратковременного сбоя/dnsmasq-таймаута: разовый
+    // провал резолва не должен превращаться в ложную пометку «не открывается».
+    let mut last_error: Option<anyhow::Error> = None;
+    let mut addrs: Vec<IpAddr> = Vec::new();
+    for attempt in 0..2 {
+        match tokio::net::lookup_host((host, 0)).await {
+            Ok(iter) => {
+                addrs = iter.map(|sa| sa.ip()).collect();
+                if !addrs.is_empty() {
+                    break;
+                }
+                last_error = None;
+            }
+            Err(error) => {
+                last_error = Some(error.into());
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
     if addrs.is_empty() {
+        if let Some(error) = last_error {
+            return Err(error).with_context(|| format!("не удалось разрешить {host}"));
+        }
         bail!("хост не разрешается: {host}");
     }
     for ip in &addrs {

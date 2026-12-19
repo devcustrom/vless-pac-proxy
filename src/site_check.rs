@@ -1,5 +1,7 @@
 //! Проверка доменов по единой модели (контентная проба direct → DPI → VPN)
 //! и фоновая проверка новых доменов из «Недавних сайтов».
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -159,6 +161,35 @@ pub async fn check_domain(st: &Arc<AppState>, domain: &str) -> CheckEntry {
     check_domain_full(st, domain).await.entry
 }
 
+/// Домен для автопроверки: сводим поддомены к registrable-домену
+/// (eTLD+1, с небольшим списком двухуровневых зон), чтобы посещение
+/// `rr3---sn-...googlevideo.com` проверяло и добавляло `googlevideo.com`,
+/// а не сотни уникальных поддоменов. Правила по родителю действуют на
+/// поддомены через suffix-matching route_plan/Xray.
+pub fn check_domain_for_auto(raw: &str) -> Option<String> {
+    const TWO_LEVEL: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.ru", "net.ru",
+        "org.ru", "pp.ru", "com.br", "com.au", "net.au", "org.au", "co.jp",
+        "ne.jp", "or.jp", "com.cn", "net.cn", "org.cn", "com.tr", "com.kz",
+        "com.ua", "co.kr", "co.in", "com.tw", "com.hk", "com.sg", "com.vn",
+        "co.id", "co.th", "com.mx", "com.ar", "com.pl", "com.es", "com.my",
+        "co.za", "co.nz", "com.ph", "com.pk", "com.eg", "com.sa", "com.ae",
+        "co.il", "com.co",
+    ];
+    let domain = normalize_visited_domain(raw)?;
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return Some(domain);
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let keep = if TWO_LEVEL.contains(&last_two.as_str()) { 3 } else { 2 };
+    if labels.len() > keep {
+        Some(labels[labels.len() - keep..].join("."))
+    } else {
+        Some(domain)
+    }
+}
+
 fn valid_candidate(domain: &str) -> bool {
     normalize_visited_domain(domain).is_some()
 }
@@ -182,14 +213,18 @@ async fn add_unavailable(st: &Arc<AppState>, domain: &str) {
         return;
     }
     crate::router::notify_apply();
-    crate::route_auto::spawn_check_one(st.clone(), domain.to_string());
+    if !crate::router::is_active() {
+        crate::route_auto::spawn_check_one(st.clone(), domain.to_string());
+    }
     wlog!("автопроверка: {domain} недоступен напрямую, добавлен в авто-список");
-    let st = st.clone();
-    tokio::spawn(async move {
-        if let Err(e) = crate::lists::refresh(&st).await {
-            wlog!("автопроверка: обновление списков — {e}");
-        }
-    });
+    if !crate::router::is_active() {
+        let st = st.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::lists::refresh(&st).await {
+                wlog!("автопроверка: обновление списков — {e}");
+            }
+        });
+    }
 }
 
 async fn run_cycle(st: &Arc<AppState>) {
@@ -200,15 +235,23 @@ async fn run_cycle(st: &Arc<AppState>) {
     let now = chrono::Utc::now().timestamp();
     let cutoff = now - 86_400;
     let checked = st.store.checked_domains(cutoff).unwrap_or_default();
-    let candidates: Vec<String> = st
-        .store
-        .visited(cutoff, 50)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| !checked.contains(&row.domain) && valid_candidate(&row.domain))
-        .map(|row| row.domain)
-        .take(3)
-        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<String> = Vec::new();
+    for row in st.store.visited(cutoff, 300).unwrap_or_default() {
+        let Some(domain) = check_domain_for_auto(&row.domain) else {
+            continue;
+        };
+        if checked.contains(&domain) || !seen.insert(domain.clone()) {
+            continue;
+        }
+        if crate::route_auto::is_direct_domain(st, &domain) {
+            continue;
+        }
+        candidates.push(domain);
+        if candidates.len() >= 2 {
+            break;
+        }
+    }
     for domain in candidates {
         if let Err(e) = st.store.mark_checked(&domain, now) {
             wlog!("автопроверка: {e:#}");
@@ -230,22 +273,205 @@ async fn run_cycle(st: &Arc<AppState>) {
 pub fn spawn_scheduler(st: Arc<AppState>) {
     tokio::spawn(async move {
         let notify = visited_notify();
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
         loop {
             run_cycle(&st).await;
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(90)) => {},
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {},
                 _ = notify.notified() => {
-                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    // Не даём потоку новых DNS-запросов крутить проверку
+                    // непрерывно: не чаще одного цикла в 20 секунд.
+                    tokio::time::sleep(Duration::from_secs(20)).await;
                 },
             }
         }
     });
 }
 
+static REPAIRING: AtomicBool = AtomicBool::new(false);
+
+/// Флаг на время одноразовой починки: watcher не перезапускает шлюз на
+/// каждое исправленное состояние, а делает один apply в конце.
+pub fn set_repairing(value: bool) {
+    REPAIRING.store(value, Ordering::SeqCst);
+}
+
+pub fn repair_in_progress() -> bool {
+    REPAIRING.load(Ordering::SeqCst)
+}
+
+/// Ошибка резолва/валидации в сохранённом состоянии означает, что проба
+/// тогда не состоялась; такие ложные пометки снимаем без сетевого запроса.
+fn stale_probe_error(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    [
+        "разрешить",
+        "разрешается",
+        "запрещён",
+        "некорректн",
+        "url пробы",
+        "не удалось получить",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Одноразовая починка данных, накопленных старой автопроверкой NanoPi:
+/// раньше проверялись сотни случайных поддоменов (1-courier.push.apple.com,
+/// ...fbcdn.net и т.п.), а любой сбой DNS/валидации/403 пометил домен
+/// «напрямую не открывается» и добавил его в авто-список. Здесь удаляем
+/// автоматические состояния поддоменов (авто-проверка теперь сворачивает их
+/// к registrable-домену), снимаем пометки с ошибками резолва и перепроверяем
+/// оставшиеся базовые домены быстрой direct-пробой: если прямой ответ
+/// рабочий — снимаем пометку и убираем домен из авто-списка.
+pub async fn repair_legacy_probe_data(st: &Arc<AppState>, dir: &std::path::Path) {
+    let marker = dir.join(".probe-repair-v2");
+    if marker.exists() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let states = st.store.domain_states().unwrap_or_default();
+    let mut clear_domains: HashSet<String> = HashSet::new();
+    let mut suspects: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut reset_now = 0usize;
+    for (domain, state) in &states {
+        if state.direct_manual {
+            continue;
+        }
+        let base = check_domain_for_auto(domain).unwrap_or_default();
+        if base != *domain {
+            let _ = st.store.delete_domain_state(domain);
+            clear_domains.insert(domain.clone());
+            continue;
+        }
+        if !state.direct_broken {
+            continue;
+        }
+        let err = state.last_error.as_deref().unwrap_or("");
+        if stale_probe_error(err) {
+            let mut fixed = state.clone();
+            fixed.direct_broken = false;
+            fixed.dpi_strategy = None;
+            fixed.dpi_ok = None;
+            fixed.last_route = None;
+            fixed.last_error = None;
+            fixed.last_checked = now;
+            if fixed.domain.is_empty() {
+                fixed.domain = domain.clone();
+            }
+            if st.store.save_domain_state(&fixed).is_ok() {
+                clear_domains.insert(domain.clone());
+                reset_now += 1;
+            }
+            continue;
+        }
+        suspects.push((
+            domain.clone(),
+            state.probe_url.clone(),
+            state.probe_expect.clone(),
+        ));
+    }
+    let total = suspects.len() + reset_now;
+    let mut fixed_probe = 0usize;
+    const CHUNK: usize = 4;
+    for chunk in suspects.chunks(CHUNK) {
+        let mut futs = Vec::with_capacity(chunk.len());
+        for (domain, probe_url, probe_expect) in chunk {
+            let domain = domain.clone();
+            let probe_url = probe_url.clone();
+            let probe_expect = probe_expect.clone();
+            futs.push(async move {
+                let url = match crate::probe_util::parse_probe_url(probe_url.as_deref(), &domain) {
+                    Ok(url) => url,
+                    Err(_) => return Some(domain),
+                };
+                if crate::probe_util::validate_probe_url(&url).await.is_err() {
+                    return Some(domain);
+                }
+                let outcome =
+                    crate::probe_util::fetch_probe(&url, probe_expect.as_deref(), None).await;
+                if outcome.ok {
+                    Some(domain)
+                } else {
+                    None
+                }
+            });
+        }
+        for result in futures_util::future::join_all(futs).await {
+            let Some(domain) = result else { continue };
+            let Some(mut state) = st.store.domain_state(&domain).ok().flatten() else {
+                continue;
+            };
+            if state.direct_manual {
+                continue;
+            }
+            state.direct_broken = false;
+            state.dpi_strategy = None;
+            state.dpi_ok = None;
+            state.last_route = None;
+            state.last_error = None;
+            state.last_checked = now;
+            if let Err(error) = st.store.save_domain_state(&state) {
+                wlog!("починка проб {domain}: {error:#}");
+                continue;
+            }
+            clear_domains.insert(domain);
+            fixed_probe += 1;
+        }
+    }
+    let fixed = reset_now + fixed_probe;
+    let mut removed_extra = 0usize;
+    if let Ok(sets) = st.mutate_domain_sets(|sets| {
+        let before = sets.extra.len();
+        let manual: HashSet<String> = sets
+            .vpn_only
+            .iter()
+            .chain(sets.direct.iter())
+            .map(|d| d.trim().to_ascii_lowercase())
+            .collect();
+        sets.extra.retain(|item| {
+            let value = item.trim().to_ascii_lowercase();
+            if manual.contains(&value) {
+                return true;
+            }
+            let base = check_domain_for_auto(&value).unwrap_or_default();
+            if base != value {
+                return false;
+            }
+            !clear_domains.contains(&value)
+        });
+        removed_extra = before - sets.extra.len();
+    }) {
+        wlog!(
+            "починка проб: проверено базовых {total}, снята ложная пометка у {fixed} (без сети {reset_now}, пробой {fixed_probe}), удалено записей авто-списка {removed_extra}, поддоменов очищено {}",
+            clear_domains.len().saturating_sub(fixed)
+        );
+        let _ = sets;
+    }
+    let _ = std::fs::write(&marker, "1");
+    crate::router::notify_apply();
+}
+
 #[cfg(test)]
 mod tests {
-    use super::valid_candidate;
+    use super::{check_domain_for_auto, valid_candidate};
+
+    #[test]
+    fn collapses_subdomains_to_registrable_domain() {
+        assert_eq!(
+            check_domain_for_auto("rr1---sn-jp4gv8pxnxup-n8me.googlevideo.com").as_deref(),
+            Some("googlevideo.com")
+        );
+        assert_eq!(
+            check_domain_for_auto("api.t-bank-app.ru").as_deref(),
+            Some("t-bank-app.ru")
+        );
+        assert_eq!(
+            check_domain_for_auto("shop.example.co.uk").as_deref(),
+            Some("example.co.uk")
+        );
+        assert_eq!(check_domain_for_auto("panel.lan"), None);
+    }
 
     #[test]
     fn skips_local_and_invalid_hosts() {

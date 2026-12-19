@@ -10,7 +10,7 @@ pub mod state;
 pub mod strategies;
 pub mod xray_config;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
@@ -234,21 +234,58 @@ async fn shutdown_signal() {
 
 fn fingerprint(st: &AppState, ctx: &RouterContext) -> String {
     let file = ctx.file_snapshot();
+    let gateway_requested = file.settings.gateway_requested();
     let active = st.store.active_xray_profile().ok().flatten();
     let sets = st.store.domain_sets().unwrap_or_default();
+    let dpi_overrides: HashSet<String> = sets
+        .dpi
+        .iter()
+        .map(|domain| domain.trim().to_ascii_lowercase())
+        .collect();
     let mut domain_states: Vec<_> = st.store.domain_states().unwrap_or_default().into_values().collect();
     domain_states.sort_by(|a, b| a.domain.cmp(&b.domain));
-    let route_state: Vec<Value> = domain_states
-        .iter()
-        .map(|state| {
+    // В fingerprint попадают только состояния, реально влияющие на правила
+    // Xray: помеченные «напрямую не открывается» и домены с DPI-override.
+    // Иначе автопроверка сотен посещённых доменов перезапускает шлюз на
+    // каждый прямой (direct-ok) домен и кладёт панель/роутер.
+    let route_state: Vec<Value> = if gateway_requested {
+        domain_states
+            .iter()
+            .filter(|state| {
+                state.direct_broken
+                    || dpi_overrides.contains(&state.domain.trim().to_ascii_lowercase())
+            })
+            .map(|state| {
+                json!({
+                    "domain": state.domain,
+                    "directBroken": state.direct_broken,
+                    "dpiStrategy": state.dpi_strategy,
+                    "dpiOk": state.dpi_ok,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let route_sets = if gateway_requested {
+        json!({
+            "direct": sets.direct,
+            "vpnOnly": sets.vpn_only,
+            "dpi": sets.dpi,
+        })
+    } else {
+        Value::Null
+    };
+    let active_value = if gateway_requested {
+        active.map(|row| {
             json!({
-                "domain": state.domain,
-                "directBroken": state.direct_broken,
-                "dpiStrategy": state.dpi_strategy,
-                "dpiOk": state.dpi_ok,
+                "slug": row.slug,
+                "config": row.config_json,
             })
         })
-        .collect();
+    } else {
+        None
+    };
     let desktop = st.settings_snapshot();
     let local_domains = st
         .local_domains
@@ -261,12 +298,12 @@ fn fingerprint(st: &AppState, ctx: &RouterContext) -> String {
         .collect();
     let engine_present = |name: &str| st.dir.join(name).is_file() || st.dir.join("bin").join(name).is_file();
     let value = json!({
-        "file": file,
-        "active": active.map(|row| json!({
-            "slug": row.slug,
-            "config": row.config_json,
-        })),
-        "sets": sets,
+        // Только настройки шлюза, без метаданных каталога стратегий
+        // (checkedAt/latency/available): фоновые тесты стратегий не должны
+        // перезапускать Xray и пул ciadpi.
+        "file": file.settings,
+        "active": active_value,
+        "sets": route_sets,
         "domainStates": route_state,
         "localDomains": local_domains,
         "telegram": {
@@ -582,6 +619,20 @@ pub async fn run() -> Result<()> {
             }
         });
     }
+    // Одноразовая починка ложных direct-пометок и авто-списка от старых
+    // версий автопроверки идёт в фоне: панель и первый apply шлюза не ждут
+    // перепроверку доменов, а watcher на время починки не перезапускает шлюз
+    // на каждое исправленное состояние.
+    if !data_dir.join(".probe-repair-v2").exists() {
+        crate::site_check::set_repairing(true);
+        let st_repair = st.clone();
+        let dir_repair = data_dir.clone();
+        tokio::spawn(async move {
+            crate::site_check::repair_legacy_probe_data(&st_repair, &dir_repair).await;
+            crate::site_check::set_repairing(false);
+            crate::router::notify_apply();
+        });
+    }
     crate::api::start_services(st.clone()).await;
 
     // Каталог стратегий ByeDPI обновляется сам (как на Android): при первом
@@ -660,6 +711,7 @@ pub async fn run() -> Result<()> {
         let ctx_watch = ctx.clone();
         let st_watch = st.clone();
         tokio::spawn(async move {
+            let mut last_apply: Option<std::time::Instant> = None;
             loop {
                 let before = fingerprint(&st_watch, &ctx_watch);
                 let changed = ctx_watch
@@ -669,7 +721,42 @@ pub async fn run() -> Result<()> {
                     .map(|guard| guard.as_deref() != Some(before.as_str()))
                     .unwrap_or(true);
                 if changed {
-                    apply_now(&st_watch).await;
+                    // Пока фоновая починка исправляет старые состояния, не
+                    // перезапускаем шлюз на каждое из них: после починки
+                    // будет один apply. Первый apply при старте выполняем сразу.
+                    if crate::site_check::repair_in_progress() {
+                        let applied_once = ctx_watch
+                            .last_fingerprint
+                            .lock()
+                            .ok()
+                            .map(|guard| guard.is_some())
+                            .unwrap_or(false);
+                        if applied_once {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            continue;
+                        }
+                    }
+                    // Коалесцируем серию изменений (например, автопроверка
+                    // нескольких доменов подряд), чтобы не перезапускать
+                    // Xray и пул ciadpi несколько раз в секунду.
+                    const MIN_APPLY_INTERVAL: Duration = Duration::from_secs(10);
+                    if let Some(previous) = last_apply {
+                        let elapsed = previous.elapsed();
+                        if elapsed < MIN_APPLY_INTERVAL {
+                            tokio::time::sleep(MIN_APPLY_INTERVAL - elapsed).await;
+                        }
+                    }
+                    let latest = fingerprint(&st_watch, &ctx_watch);
+                    let still_changed = ctx_watch
+                        .last_fingerprint
+                        .lock()
+                        .ok()
+                        .map(|guard| guard.as_deref() != Some(latest.as_str()))
+                        .unwrap_or(true);
+                    if still_changed {
+                        apply_now(&st_watch).await;
+                        last_apply = Some(std::time::Instant::now());
+                    }
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {},
