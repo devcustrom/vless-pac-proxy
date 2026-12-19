@@ -1,6 +1,6 @@
 [package]
 name = "wireproxy-router"
-version = "0.7.11"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Wireproxy Router — OpenWrt/NanoPi LAN gateway на общем ядре wireproxy-control"

@@ -4320,7 +4320,7 @@ dependencies = [
 
 [[package]]
 name = "wireproxy-control"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4364,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "wireproxy-router"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "tokio",
