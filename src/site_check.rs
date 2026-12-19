@@ -1,12 +1,39 @@
 //! Проверка доменов по единой модели (контентная проба direct → DPI → VPN)
 //! и фоновая проверка новых доменов из «Недавних сайтов».
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::route_auto::{ProbeResult, ProbeSet, RouteDecision};
 use crate::routing::AutoChannel;
 use crate::state::{AppState, CheckEntry};
 use crate::wlog;
+
+fn visited_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Будит планировщик автопроверки после появления новых доменов из DNS LAN.
+pub fn notify_visited() {
+    visited_notify().notify_one();
+}
+
+/// Нормализует имя из DNS-запроса LAN для списка посещённых сайтов:
+/// только публичные доменные имена, без локальных зон и reverse-DNS.
+pub fn normalize_visited_domain(raw: &str) -> Option<String> {
+    let domain = crate::lists::validate_hostname(raw)?;
+    if domain.ends_with(".lan")
+        || domain.ends_with(".local")
+        || domain.ends_with(".localhost")
+        || domain.ends_with(".arpa")
+        || domain.ends_with(".home")
+        || domain.ends_with(".internal")
+        || domain == "localhost"
+    {
+        return None;
+    }
+    Some(domain)
+}
 
 pub struct CheckOutcome {
     pub entry: CheckEntry,
@@ -133,10 +160,7 @@ pub async fn check_domain(st: &Arc<AppState>, domain: &str) -> CheckEntry {
 }
 
 fn valid_candidate(domain: &str) -> bool {
-    if domain.ends_with(".localhost") || domain.ends_with(".local") {
-        return false;
-    }
-    crate::lists::validate_hostname(domain).is_some()
+    normalize_visited_domain(domain).is_some()
 }
 
 async fn add_unavailable(st: &Arc<AppState>, domain: &str) {
@@ -205,10 +229,16 @@ async fn run_cycle(st: &Arc<AppState>) {
 
 pub fn spawn_scheduler(st: Arc<AppState>) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(20)).await;
+        let notify = visited_notify();
+        tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
             run_cycle(&st).await;
-            tokio::time::sleep(Duration::from_secs(90)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(90)) => {},
+                _ = notify.notified() => {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                },
+            }
         }
     });
 }
@@ -222,6 +252,7 @@ mod tests {
         assert!(valid_candidate("example.com"));
         assert!(!valid_candidate("app.localhost"));
         assert!(!valid_candidate("printer.local"));
+        assert!(!valid_candidate("panel.lan"));
         assert!(!valid_candidate("127.0.0.1"));
         assert!(!valid_candidate("bad host"));
     }

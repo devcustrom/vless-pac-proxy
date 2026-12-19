@@ -1496,6 +1496,25 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
             next,
         )
     };
+    let sets_for_visits = crate::store::DomainSets {
+        extra: extra.clone(),
+        direct: direct_domains.clone(),
+        vpn_only: vpn_only.clone(),
+        dpi: dpi_domains.clone(),
+    };
+    let visit_availability = match crate::router::context() {
+        Some(ctx) if crate::router::is_active() => {
+            let rs = ctx.file_snapshot().settings;
+            crate::route_plan::MethodAvailability {
+                vpn: rs.vpn_enabled(),
+                dpi: rs.dpi_enabled,
+            }
+        }
+        _ => crate::route_plan::MethodAvailability {
+            vpn: settings.xray_enabled || settings.wireguard_enabled,
+            dpi: settings.dpi_enabled && crate::dpi_engine::active_port().is_some(),
+        },
+    };
     let (visited, visited_total) = {
         let cutoff = chrono::Utc::now().timestamp() - 86_400;
         let rows = st.store.visited(cutoff, 300).unwrap_or_default();
@@ -1524,6 +1543,16 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
                 } else {
                     "direct"
                 };
+                let route_state = crate::route_plan::state_for(&row.domain, &domain_states);
+                let resolved = crate::route_plan::resolve_route(
+                    &row.domain,
+                    &sets_for_visits,
+                    &domain_states,
+                    visit_availability,
+                );
+                let in_auto = extra.iter().any(|item| item == &row.domain)
+                    || dpi_domains.iter().any(|item| item == &row.domain)
+                    || vpn_only.iter().any(|item| item == &row.domain);
                 json!({
                     "domain": row.domain,
                     "count": row.count,
@@ -1531,8 +1560,16 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
                     "route": route,
                     "routeSource": route_source,
                     "autoRoute": auto_route,
-                    "inAuto": extra.iter().any(|item| item == &row.domain),
+                    "inAuto": in_auto,
                     "checked": row.checked,
+                    "decisionRoute": resolved.method.as_str(),
+                    "override": resolved.override_mode.as_str(),
+                    "directBroken": route_state.map(|s| s.direct_broken).unwrap_or(false),
+                    "dpiStrategy": route_state.and_then(|s| s.dpi_strategy.clone()),
+                    "dpiOk": route_state.and_then(|s| s.dpi_ok),
+                    "lastRoute": route_state.and_then(|s| s.last_route.clone()),
+                    "lastChecked": route_state.map(|s| s.last_checked).unwrap_or(0),
+                    "lastError": route_state.and_then(|s| s.last_error.clone()),
                 })
             })
             .collect();

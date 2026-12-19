@@ -74,9 +74,13 @@ const filtered = computed(() => {
     if (q && !item.domain.toLowerCase().includes(q)) return false
     const check = latestChecks.value[item.domain]
     if (filter.value === 'auto') return !!item.inAuto
-    if (filter.value === 'direct') return !item.inAuto && !item.route
-    if (filter.value === 'needs') return check?.verdict === 'vpn-helps'
-    if (filter.value === 'unchecked') return !item.checked
+    if (filter.value === 'direct') {
+      return item.decisionRoute === 'direct' && !item.inAuto
+    }
+    if (filter.value === 'needs') {
+      return item.decisionRoute === 'vpn' || item.decisionRoute === 'dpi' || check?.verdict === 'vpn-helps' || check?.verdict === 'dpi-helps'
+    }
+    if (filter.value === 'unchecked') return !item.checked && !item.lastChecked
     return true
   })
 })
@@ -108,6 +112,26 @@ function onQueryPaste(event) {
 }
 
 function routeLabel(item) {
+  if (item.override === 'direct') return 'Override · напрямую'
+  if (item.override === 'vpn') return 'Override · только VPN'
+  if (item.override === 'dpi') return 'Override · через DPI'
+  if (!item.lastChecked && !item.checked) return 'не проверено'
+  if (item.directBroken) {
+    const method =
+      item.decisionRoute === 'vpn'
+        ? 'VPN'
+        : item.decisionRoute === 'dpi'
+          ? item.dpiStrategy
+            ? `DPI · ${item.dpiStrategy}`
+            : 'DPI'
+          : 'напрямую'
+    return `Напрямую не открывается → ${method}`
+  }
+  if (item.decisionRoute === 'dpi') {
+    return item.dpiStrategy ? `DPI · ${item.dpiStrategy}` : 'DPI'
+  }
+  if (item.decisionRoute === 'vpn') return 'VPN'
+  if (item.decisionRoute === 'direct') return 'Напрямую'
   if (item.routeSource === 'vpn-only') {
     return `Всегда VPN · ${item.route === 'vless' ? 'VLESS' : 'WireGuard'}`
   }
@@ -122,9 +146,32 @@ function routeLabel(item) {
 }
 
 function routeVariant(item) {
-  if (item.routeSource === 'vpn-only') return 'success'
+  if (item.directBroken) return 'warning'
+  if (item.override === 'direct' || item.decisionRoute === 'direct') return 'outline'
+  if (item.override === 'vpn' || item.decisionRoute === 'vpn') return 'success'
+  if (item.override === 'dpi' || item.decisionRoute === 'dpi') return 'warning'
+  if (item.directBroken) return 'warning'
+  if (!item.lastChecked && !item.checked) return 'outline'
+  if (item.routeSource === 'vpn-only' || item.route) return 'success'
   if (item.inAuto || item.routeSource === 'auto') return 'secondary'
-  return item.route ? 'success' : 'outline'
+  return 'outline'
+}
+
+function routeHint(item) {
+  const parts = []
+  if (item.override && item.override !== 'auto') parts.push(`override: ${item.override}`)
+  if (item.decisionRoute) parts.push(`маршрут: ${item.decisionRoute}`)
+  if (item.dpiStrategy) parts.push(`стратегия: ${item.dpiStrategy}`)
+  if (item.directBroken) parts.push('напрямую не открывается')
+  if (item.dpiOk === true) parts.push('DPI-проба: успешно')
+  if (item.dpiOk === false) parts.push('DPI-проба: не помогло')
+  if (item.lastError) parts.push(`ошибка: ${item.lastError}`)
+  if (item.lastChecked) parts.push(`проверено: ${formatTime(item.lastChecked)}`)
+  return parts.join('\n') || 'Домен ожидает проверки'
+}
+
+function formatTime(timestamp) {
+  return new Date(timestamp * 1000).toLocaleString()
 }
 
 function checkFor(domain) {
@@ -278,7 +325,7 @@ async function toggleAuto(item, enabled) {
             <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span class="min-w-0 break-all text-sm font-medium">{{ item.domain }}</span>
               <span class="text-xs text-muted-foreground">×{{ item.count }}</span>
-              <Badge :variant="routeVariant(item)">
+              <Badge :variant="routeVariant(item)" :title="routeHint(item)">
                 {{ routeLabel(item) }}
               </Badge>
             </div>
@@ -340,7 +387,7 @@ async function toggleAuto(item, enabled) {
         </li>
       </ul>
       <p v-else class="text-xs text-muted-foreground">
-        Пока пусто — список наполнится, когда включён системный прокси.
+        Пока пусто — домены появятся автоматически, когда устройства обращаются к сайтам через LAN/DNS или прокси.
       </p>
 
       <div

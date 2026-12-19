@@ -5,7 +5,7 @@ use anyhow::{anyhow, Result};
 use reqwest::Client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 
 pub const DNS_PORT: u16 = 15353;
 
@@ -19,6 +19,7 @@ pub struct DnsConfig {
 pub struct DnsServer {
     client: Client,
     config: Arc<RwLock<DnsConfig>>,
+    visits: Option<mpsc::UnboundedSender<String>>,
 }
 
 impl DnsServer {
@@ -27,7 +28,17 @@ impl DnsServer {
             .timeout(std::time::Duration::from_secs(5))
             .user_agent(format!("wireproxy-router/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            visits: None,
+        })
+    }
+
+    /// Подключает поток посещённых доменов из DNS-запросов LAN.
+    pub fn with_visits(mut self, visits: mpsc::UnboundedSender<String>) -> Self {
+        self.visits = Some(visits);
+        self
     }
 
     pub fn spawn(self, bind: &str) -> Result<()> {
@@ -97,6 +108,13 @@ impl DnsServer {
                     .any(|domain| !domain.is_empty() && name.eq_ignore_ascii_case(domain))
                 {
                     return Ok(local_response(query, qtype, question_end, local_ip));
+                }
+            }
+            // A/AAAA/HTTPS-запросы обычных сайтов — это и есть посещённые
+            // домены LAN. Локальные имена отсекаются в потребителе канала.
+            if matches!(qtype, 1 | 28 | 65) {
+                if let Some(tx) = self.visits.as_ref() {
+                    let _ = tx.send(name);
                 }
             }
         }

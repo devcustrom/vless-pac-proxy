@@ -10,6 +10,7 @@ pub mod state;
 pub mod strategies;
 pub mod xray_config;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
@@ -476,9 +477,12 @@ pub async fn run() -> Result<()> {
     let _ = GLOBAL.set(ctx.clone());
     ACTIVE.store(true, Ordering::SeqCst);
 
-    // DNS-сервер для LAN (redirect из nftables на :15353).
+    // DNS-сервер для LAN (redirect из nftables на :15353). Доменные
+    // A/AAAA/HTTPS-запросы дополнительно питают «Недавние сайты» и
+    // автопроверку маршрутов на роутере (LAN-трафик идёт мимо smart proxy).
+    let (visit_tx, mut visit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     match DnsServer::new(dns_config()) {
-        Ok(server) => match server.spawn("0.0.0.0") {
+        Ok(server) => match server.with_visits(visit_tx).spawn("0.0.0.0") {
             Ok(()) => crate::wlog!("router: DNS слушает 0.0.0.0:{}", dns::DNS_PORT),
             Err(error) => crate::wlog!("router: DNS-сервер не запущен — {error:#}"),
         },
@@ -509,6 +513,56 @@ pub async fn run() -> Result<()> {
     }
     if let Err(error) = normalize_lan_domains(&st) {
         crate::wlog!("router: не удалось нормализовать локальные домены — {error:#}");
+    }
+
+    // Посещённые домены LAN: DNS-сервер приложения видит A/AAAA/HTTPS
+    // запросы всех клиентов, пишем их в общий `visited` (для вкладки «Сайты»
+    // и автопроверки маршрутов) с дедупликацией по времени.
+    {
+        let st_visits = st.clone();
+        tokio::spawn(async move {
+            let mut recent: HashMap<String, i64> = HashMap::new();
+            while let Some(first) = visit_rx.recv().await {
+                let mut names = Vec::with_capacity(64);
+                names.push(first);
+                while names.len() < 300 {
+                    match visit_rx.try_recv() {
+                        Ok(next) => names.push(next),
+                        Err(_) => break,
+                    }
+                }
+                let now = state::unix_now();
+                let local: Vec<String> = st_visits
+                    .local_domains
+                    .lock()
+                    .map(|list| list.iter().map(|item| item.domain.clone()).collect())
+                    .unwrap_or_default();
+                let mut added = 0usize;
+                for raw in names {
+                    let Some(domain) = crate::site_check::normalize_visited_domain(&raw) else {
+                        continue;
+                    };
+                    if local.iter().any(|item| item.eq_ignore_ascii_case(&domain)) {
+                        continue;
+                    }
+                    if let Some(last) = recent.get(&domain) {
+                        if now.saturating_sub(*last) < 60 {
+                            continue;
+                        }
+                    }
+                    recent.insert(domain.clone(), now);
+                    if st_visits.store.note_visit(&domain).is_ok() {
+                        added += 1;
+                    }
+                }
+                if recent.len() > 4096 {
+                    recent.retain(|_, at| now.saturating_sub(*at) < 3600);
+                }
+                if added > 0 {
+                    crate::site_check::notify_visited();
+                }
+            }
+        });
     }
 
     if !data_dir.join("tgws-proxy").is_file() {
