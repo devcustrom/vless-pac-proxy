@@ -103,7 +103,7 @@ fn candidate_domains(
 fn dpi_strategies_needed(st: &Arc<AppState>, file: &RouterFileState) -> Vec<String> {
     let global = file.settings.dpi_strategy.trim().to_string();
     let mut out: Vec<String> = Vec::new();
-    let mut push = |id: String, out: &mut Vec<String>| {
+    let push = |id: String, out: &mut Vec<String>| {
         let value = id.trim().to_string();
         if !value.is_empty() && !out.iter().any(|item| item == &value) {
             out.push(value);

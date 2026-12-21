@@ -34,9 +34,9 @@ jobs:
             echo "::warning::Android release secrets are not configured; APK asset will be skipped"
           fi
 
-  windows:
+  web:
     needs: preflight
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -47,6 +47,20 @@ jobs:
       - name: Фронтенд
         working-directory: web
         run: npm ci && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+  windows:
+    needs: web
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Сборка
@@ -61,18 +75,14 @@ jobs:
           path: wireproxy-control-windows-x64.exe
 
   macos:
-    needs: preflight
+    needs: web
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/download-artifact@v4
         with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Фронтенд
-        working-directory: web
-        run: npm ci && npm run build
+          name: web-dist
+          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin

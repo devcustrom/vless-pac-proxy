@@ -93,11 +93,11 @@ fn clean_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std
 
 fn main() {
     #[cfg(target_os = "macos")]
-    macos::init_panic_hook();
+    wireproxy_control::macos::init_panic_hook();
     if let Err(error) = run() {
         eprintln!("{error:#}");
         #[cfg(target_os = "macos")]
-        macos::show_error(&error);
+        wireproxy_control::macos::show_error(&error);
         std::process::exit(1);
     }
 }
@@ -110,8 +110,8 @@ fn run() -> anyhow::Result<()> {
     // и перезапускаемся оттуда до создания каталога данных и tray.
     #[cfg(target_os = "macos")]
     {
-        macos::self_install_from_dmg();
-        macos::eject_leftover_install_volumes();
+        wireproxy_control::macos::self_install_from_dmg();
+        wireproxy_control::macos::eject_leftover_install_volumes();
     }
 
     let cli = Cli::parse_from(clean_cli_args(std::env::args_os()));

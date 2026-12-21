@@ -2105,7 +2105,7 @@ async fn domain_profiles_post(
                 )
                     .into_response();
             }
-            let sets = match st.set_domain_xray_profile(&domain, slug) {
+            let _sets = match st.set_domain_xray_profile(&domain, slug) {
                 Ok(sets) => sets,
                 Err(e) => {
                     return (

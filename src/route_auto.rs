@@ -854,7 +854,7 @@ pub fn reconcile_lists(st: &Arc<AppState>) {
     if extra.len() == before_extra && pins.len() == before_pins {
         return;
     }
-    let sets = match st.mutate_domain_sets(|sets| {
+    let _sets = match st.mutate_domain_sets(|sets| {
         sets.extra = extra;
         sets.vpn_only = pins;
     }) {
