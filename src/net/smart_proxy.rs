@@ -139,23 +139,34 @@ async fn effective_route(
     if routing.is_direct_override(host) {
         return RouteTarget::Direct;
     }
-    // Закреплённый профиль важнее авто-выбора и всегда идёт через Xray,
-    // даже если канал считается нездоровым: подмены быть не должно.
-    if routing.pin_for(host).is_some() {
-        return RouteTarget::Channel(Channel::Vless);
-    }
     let settings = state.settings_snapshot();
     let sets = state.domain_sets_snapshot();
     let states = state.store.domain_states().unwrap_or_default();
     let has_state = state_for(host, &states).is_some();
     let override_mode = route_override_for(host, &sets);
+    let dpi_port = if settings.dpi_enabled {
+        crate::dpi_engine::active_port()
+    } else {
+        None
+    };
+    let vpn_healthy = routing.vless_healthy || routing.wg_healthy;
+
+    // Закреплённый профиль важнее авто-выбора: идёт через Xray. Если
+    // VPN-канал недоступен, пробуем DPI/напрямую, чтобы прокси не рвал
+    // соединение "upstream не отвечает".
+    if routing.pin_for(host).is_some() {
+        if routing.vless_healthy {
+            return RouteTarget::Channel(Channel::Vless);
+        }
+        if routing.wg_healthy {
+            return RouteTarget::Channel(Channel::Wireguard);
+        }
+        if let Some(proxy_port) = dpi_port {
+            return RouteTarget::Dpi(proxy_port);
+        }
+        return RouteTarget::Direct;
+    }
     if has_state || !matches!(override_mode, RouteOverride::Auto) {
-        let dpi_port = if settings.dpi_enabled {
-            crate::dpi_engine::active_port()
-        } else {
-            None
-        };
-        let vpn_healthy = routing.vless_healthy || routing.wg_healthy;
         let resolved = resolve_route(
             host,
             &sets,
@@ -191,13 +202,36 @@ async fn effective_route(
     if let Some(choice) = routing.auto_for(host) {
         return match choice.channel {
             AutoChannel::Direct => RouteTarget::Direct,
-            AutoChannel::Wireguard => RouteTarget::Channel(routing.available(Channel::Wireguard)),
-            AutoChannel::Vless => RouteTarget::Channel(routing.available(Channel::Vless)),
+            AutoChannel::Wireguard => {
+                if vpn_healthy {
+                    RouteTarget::Channel(routing.available(Channel::Wireguard))
+                } else if let Some(proxy_port) = dpi_port {
+                    RouteTarget::Dpi(proxy_port)
+                } else {
+                    RouteTarget::Direct
+                }
+            }
+            AutoChannel::Vless => {
+                if vpn_healthy {
+                    RouteTarget::Channel(routing.available(Channel::Vless))
+                } else if let Some(proxy_port) = dpi_port {
+                    RouteTarget::Dpi(proxy_port)
+                } else {
+                    RouteTarget::Direct
+                }
+            }
         };
     }
     let Some(route) = routing.route_for(host) else {
         return RouteTarget::Direct;
     };
+    if !vpn_healthy {
+        return if let Some(proxy_port) = dpi_port {
+            RouteTarget::Dpi(proxy_port)
+        } else {
+            RouteTarget::Direct
+        };
+    }
     if !settings.direct_first {
         return RouteTarget::Channel(route);
     }
