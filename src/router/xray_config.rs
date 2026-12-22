@@ -189,11 +189,7 @@ fn build_domain_rules(
     vpn_tag: Option<&str>,
     dpi_ports: &HashMap<String, u16>,
     global_strategy: &str,
-) -> (
-    Vec<String>,
-    BTreeMap<String, Vec<String>>,
-    Vec<String>,
-) {
+) -> (Vec<String>, BTreeMap<String, Vec<String>>, Vec<String>) {
     let mut all: BTreeSet<String> = BTreeSet::new();
     for list in [&sets.extra, &sets.direct, &sets.vpn_only, &sets.dpi] {
         for domain in list {
@@ -275,10 +271,7 @@ fn apply_router_rules(
             {
                 first["tag"] = json!("vpn-out");
             }
-            vpn_tag = first
-                .get("tag")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            vpn_tag = first.get("tag").and_then(Value::as_str).map(str::to_string);
         }
     }
     outbounds.retain(|item| {
@@ -294,6 +287,17 @@ fn apply_router_rules(
     }
     outbounds.push(json!({ "tag": DNS_TAG, "protocol": "dns" }));
     outbounds.push(json!({ "tag": BLOCK_TAG, "protocol": "blackhole" }));
+    // Router-mode invariant: the Xray first outbound is the default route.
+    // Domain rules are emitted only for explicit overrides / broken-auto
+    // resolutions, so unmatched auto-direct traffic must fall back to DIRECT.
+    // Keep direct first even when VPN is enabled; VPN is selected by rules.
+    if let Some(pos) = outbounds
+        .iter()
+        .position(|item| item.get("tag").and_then(Value::as_str) == Some(DIRECT_TAG))
+    {
+        let direct = outbounds.remove(pos);
+        outbounds.insert(0, direct);
+    }
     config["outbounds"] = json!(outbounds);
 
     let (direct_rules, dpi_groups, vpn_rules) = build_domain_rules(
@@ -474,6 +478,46 @@ pub fn build_wireproxy_vpn_config(
 mod tests {
     use super::*;
     use crate::store::DomainState;
+
+    #[test]
+    fn direct_becomes_default_outbound_when_vpn_disabled() {
+        let mut config = json!({
+            "outbounds": [
+                {"tag": "vpn-out", "protocol": "vless", "settings": {}},
+                {"tag": "legacy-direct", "protocol": "freedom", "settings": {}}
+            ]
+        });
+        apply_router_rules(
+            &Store::memory(),
+            &mut config,
+            MethodAvailability { vpn: false, dpi: false },
+            &HashMap::new(),
+            "strategy-default",
+        );
+        let outs = config["outbounds"].as_array().unwrap();
+        assert_eq!(outs[0]["tag"].as_str(), Some(DIRECT_TAG));
+        assert!(outs.iter().any(|o| o["tag"] == "vpn-out"));
+    }
+
+    #[test]
+    fn direct_stays_default_outbound_when_vpn_enabled() {
+        let mut config = json!({
+            "outbounds": [
+                {"tag": "vpn-out", "protocol": "vless", "settings": {}}
+            ]
+        });
+        apply_router_rules(
+            &Store::memory(),
+            &mut config,
+            MethodAvailability { vpn: true, dpi: false },
+            &HashMap::new(),
+            "strategy-default",
+        );
+        let outs = config["outbounds"].as_array().unwrap();
+        assert_eq!(outs[0]["tag"].as_str(), Some(DIRECT_TAG));
+        assert!(outs.iter().any(|o| o["tag"] == "vpn-out"));
+    }
+
 
     fn test_sets() -> DomainSets {
         DomainSets {
