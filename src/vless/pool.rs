@@ -295,7 +295,18 @@ fn os_version() -> String {
 
 fn hwid_headers(hwid: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    let os = std::env::consts::OS;
+    // Happ-compatible naming: panels use these fields to identify a device.
+    let os = if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "android") {
+        "Android"
+    } else if cfg!(target_os = "ios") {
+        "iOS"
+    } else {
+        "Linux"
+    };
     let version = os_version();
     let model = if cfg!(windows) {
         "PC"
@@ -323,12 +334,18 @@ fn hwid_headers(hwid: &str) -> HeaderMap {
     headers
 }
 
-fn no_redirect_client(proxy_port: Option<u16>, hwid: &str) -> Result<reqwest::Client> {
+fn no_redirect_client(
+    proxy_port: Option<u16>,
+    hwid: &str,
+    jar: Arc<reqwest::cookie::Jar>,
+) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .redirect(Policy::none())
         // Некоторые панели отдают 307 на тот же URL и ставят cookie:
         // без cookie-jar ручное следование редиректам уходит в цикл.
-        .cookie_store(true)
+        // Jar общий для direct/proxy попыток одного обновления, чтобы
+        // cookie из 307 не терялась при fallback и не плодила новые сессии.
+        .cookie_provider(jar)
         .timeout(Duration::from_secs(30))
         .default_headers(hwid_headers(hwid))
         .user_agent(concat!("wireproxy-control/", env!("CARGO_PKG_VERSION")));
@@ -372,8 +389,9 @@ enum FetchOutcome {
 
 pub async fn safe_fetch_text(state: &Arc<AppState>, raw: &str) -> Result<String> {
     let hwid = state.settings_snapshot().hwid;
-    let direct = no_redirect_client(None, &hwid)?;
-    let proxied = no_redirect_client(Some(crate::vless::WIREPROXY_HTTP_PORT), &hwid).ok();
+    let jar = Arc::new(reqwest::cookie::Jar::default());
+    let direct = no_redirect_client(None, &hwid, jar.clone())?;
+    let proxied = no_redirect_client(Some(crate::vless::WIREPROXY_HTTP_PORT), &hwid, jar).ok();
     let mut current = validate_url(raw).await?;
     for _ in 0..=4 {
         let outcome = match fetch_once(&direct, current.as_str()).await {
@@ -1182,7 +1200,7 @@ mod tests {
             }
         });
 
-        let client = no_redirect_client(None, "test-hwid").unwrap();
+        let client = no_redirect_client(None, "test-hwid", Arc::new(reqwest::cookie::Jar::default())).unwrap();
         let url = format!("http://{addr}/sub");
         let first = client.get(&url).send().await.unwrap();
         assert!(first.status().is_redirection());
