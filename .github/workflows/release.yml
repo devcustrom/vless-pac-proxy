@@ -274,7 +274,7 @@ jobs:
               .build-venv/bin/python -m pip install --upgrade pip
               .build-venv/bin/python -m pip install -r sidecar/tgws/requirements-build.txt
               cd sidecar/tgws
-              ../.build-venv/bin/python -m PyInstaller --noconfirm --clean tgws.spec
+              ../../.build-venv/bin/python -m PyInstaller --noconfirm --clean tgws.spec
             '
       - name: Упаковка
         run: |
