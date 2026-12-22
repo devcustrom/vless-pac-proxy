@@ -12,6 +12,12 @@ const installing = ref(false)
 
 const current = computed(() => store.status?.version || '—')
 
+const routerMode = !!window.__WPC_ROUTER__
+const installPath = routerMode ? '/api/update/install-router' : '/api/update/install'
+const description = routerMode
+  ? 'Проверка и установка нового релиза router/NanoPi.'
+  : 'Последний релиз и прямая ссылка на бинарник.'
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function check() {
@@ -34,10 +40,10 @@ async function install() {
   if (!info.value?.available || installing.value) return
   installing.value = true
   try {
-    await api('/api/update/install', {})
-    notify('Обновление скачано, менеджер перезапускается…')
+    await api(installPath, {})
+    notify('Обновление скачано, сервис перезапускается…')
     // Ждём, пока старый процесс выйдет, updater заменит файл и поднимется
-    // новый менеджер, затем перезагружаем вкладку уже на новой версии.
+    // новая версия, затем перезагружаем вкладку уже на ней.
     for (let i = 0; i < 45; i += 1) {
       await sleep(1000)
       try {
@@ -49,7 +55,7 @@ async function install() {
           return
         }
       } catch {
-        /* менеджер перезапускается */
+        /* сервис перезапускается */
       }
     }
     window.location.reload()
@@ -61,7 +67,7 @@ async function install() {
 </script>
 
 <template>
-  <Card title="Обновление" description="Последний релиз и прямая ссылка на бинарник.">
+  <Card title="Обновление" :description="description">
     <template #icon>
       <Sparkles class="h-4 w-4 text-primary" />
     </template>
@@ -78,9 +84,9 @@ async function install() {
 
       <p v-if="info" class="text-xs text-muted-foreground">
         <template v-if="info.available">
-          Новая версия {{ info.asset || '' }}. Нажмите «Установить» — приложение
-          скачает бинарник, заменит его и перезапустит менеджер. Системный прокси
-          останется включённым, данные и настройки сохранятся.
+          Новая версия {{ info.asset || '' }}. Нажмите «Установить» — сервис
+          скачает обновление, заменит бинарник и перезапустится. Настройки и
+          данные сохранятся.
         </template>
         <template v-else>
           Обновлений нет — установлена актуальная версия.

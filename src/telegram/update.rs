@@ -53,16 +53,47 @@ impl Drop for Guard<'_> {
     }
 }
 
-pub fn platform_key() -> &'static str {
+fn linux_prefers_musl() -> bool {
+    // OpenWrt/FriendlyWrt обычно без glibc loader'а: glibc-ELF там не
+    // запускается ("required file not found"). Принимаем и явный musl
+    // loader, и отсутствие glibc loader'а как сигнал предпочесть musl.
+    ["/lib/ld-musl-aarch64.so.1", "/lib/ld-musl-armhf.so.1", "/lib/ld-musl-x86_64.so.1"]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists())
+        || !["/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-armhf.so.3"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists())
+}
+
+pub fn platform_asset_keys() -> Vec<&'static str> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     match (os, arch) {
-        ("windows", "x86_64") => "windows-x64",
-        ("macos", "x86_64") => "macos-x64",
-        ("macos", "aarch64") => "macos-arm64",
-        ("linux", "aarch64") => "linux-arm64",
-        _ => "unsupported",
+        ("windows", "x86_64") => vec!["windows-x64"],
+        ("macos", "x86_64") => vec!["macos-x64"],
+        ("macos", "aarch64") => vec!["macos-arm64"],
+        ("linux", "aarch64") => {
+            if linux_prefers_musl() {
+                // linux-arm64 оставлен как backward-compat ключ (у старых клиентов
+                // только он), поэтому в релизе он должен указывать на musl сборку.
+                vec!["linux-arm64-musl", "linux-arm64", "linux-arm64-glibc"]
+            } else {
+                vec!["linux-arm64-glibc", "linux-arm64", "linux-arm64-musl"]
+            }
+        }
+        ("linux", "x86_64") => {
+            if linux_prefers_musl() {
+                vec!["linux-x64-musl", "linux-x64"]
+            } else {
+                vec!["linux-x64-glibc", "linux-x64", "linux-x64-musl"]
+            }
+        }
+        _ => vec![],
     }
+}
+
+pub fn platform_key() -> &'static str {
+    platform_asset_keys().first().copied().unwrap_or("unsupported")
 }
 
 fn installed_path(dir: &Path) -> PathBuf {
@@ -162,6 +193,37 @@ async fn read_limited(response: reqwest::Response, limit: usize) -> Result<Vec<u
     Ok(data)
 }
 
+fn verify_sidecar_binary(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        // На Linux/OpenWrt скачанный glibc-бинарник может иметь неверный
+        // динамический loader (ENOENT => "required file not found"). Не
+        // устанавливаем такой sidecar поверх рабочего.
+        if std::env::consts::OS == "linux" {
+            let out = std::process::Command::new(path)
+                .arg("--help")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .with_context(|| format!("не удалось проверить sidecar {}", path.display()))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("код {:?}", out.status.code())
+                } else {
+                    stderr
+                };
+                bail!("скачанный sidecar не запускается на этой системе: {detail}");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn download_asset(asset: &Asset, dest: &Path) -> Result<String> {
     if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("некорректный sha256 в манифесте");
@@ -213,6 +275,7 @@ async fn download_asset(asset: &Asset, dest: &Path) -> Result<String> {
     if !actual.eq_ignore_ascii_case(&asset.sha256) {
         bail!("sha256 sidecar не совпадает");
     }
+    verify_sidecar_binary(dest)?;
     Ok(actual)
 }
 
@@ -295,15 +358,25 @@ pub async fn check_and_update(state: &Arc<AppState>, _manual: bool) -> Result<St
 
     let result = async {
         let manifest = load_manifest().await?;
-        let asset = manifest
-            .assets
-            .get(platform_key())
-            .with_context(|| format!("в манифесте нет сборки для {}", platform_key()))?;
+        let keys = platform_asset_keys();
+        let candidates: Vec<(&str, &Asset)> = keys
+            .iter()
+            .filter_map(|key| manifest.assets.get(*key).map(|asset| (*key, asset)))
+            .collect();
+        if candidates.is_empty() {
+            bail!(
+                "в манифесте нет сборки для {} (ожидались: {})",
+                platform_key(),
+                keys.join(", ")
+            );
+        }
         let target = supervisor::sidecar_path(&state.dir);
         let installed = read_installed(&state.dir);
         if let Some(installed) = &installed {
             let up_to_date = installed.version == manifest.version
-                && installed.sha256.eq_ignore_ascii_case(&asset.sha256)
+                && candidates
+                    .iter()
+                    .any(|(_, asset)| installed.sha256.eq_ignore_ascii_case(&asset.sha256))
                 && target.is_file();
             // Локальная сборка может быть новее манифеста (например, до
             // публикации релиза). Не откатываем её на старую версию.
@@ -317,12 +390,24 @@ pub async fn check_and_update(state: &Arc<AppState>, _manual: bool) -> Result<St
                 return Ok(installed.version.clone());
             }
         }
-        apply_update(state, &manifest, asset).await?;
-        set_update_state(state, |s| {
-            s.installed_version = Some(manifest.version.clone());
-            s.available_version = Some(manifest.version.clone());
-        });
-        Ok(manifest.version)
+        let mut last_err: Option<anyhow::Error> = None;
+        for (asset_key, asset) in candidates {
+            crate::wlog!("telegram: выбран ассет sidecar {asset_key}");
+            match apply_update(state, &manifest, asset).await {
+                Ok(()) => {
+                    set_update_state(state, |s| {
+                        s.installed_version = Some(manifest.version.clone());
+                        s.available_version = Some(manifest.version.clone());
+                    });
+                    return Ok(manifest.version);
+                }
+                Err(err) => {
+                    crate::wlog!("telegram: ассет {asset_key} не подошёл — {err:#}");
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("не удалось установить sidecar")))
     }
     .await;
 

@@ -71,6 +71,16 @@ enum Command {
         #[arg(long)]
         target: PathBuf,
     },
+    /// Служебный шаг обновления router из .tar.gz релиза
+    #[command(hide = true)]
+    ApplyPackage {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        package: PathBuf,
+    },
     /// Служебный шаг восстановления бэкапа после выхода менеджера
     #[command(hide = true)]
     Restore {
@@ -132,6 +142,9 @@ fn run() -> anyhow::Result<()> {
         Command::Mcp => mcp::run_stdio(&dir),
         Command::ApplyUpdate { pid, target } => {
             update::apply_pending_update(pid, &target, &dir, cli.panel_port)
+        }
+        Command::ApplyPackage { pid, target, package } => {
+            update::apply_pending_package(pid, &target, &dir, &package)
         }
         Command::Restore { pid, zip } => backup::apply_restore(pid, &zip, &dir, cli.panel_port),
         Command::Version => {

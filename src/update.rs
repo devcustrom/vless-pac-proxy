@@ -73,8 +73,10 @@ fn asset_name() -> Result<&'static str> {
         Ok("wireproxy-control-windows-x64.exe")
     } else if cfg!(target_os = "macos") {
         Ok("wireproxy-control-macos-universal")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Ok("wireproxy-router-linux-arm64.tar.gz")
     } else {
-        bail!("автообновление поддерживается только на Windows и macOS")
+        bail!("для этой платформы нет автообновления через релиз")
     }
 }
 
@@ -146,7 +148,7 @@ fn allowed_host(host: &str) -> bool {
     ) || host.ends_with(".githubusercontent.com")
 }
 
-fn valid_binary(head: &[u8]) -> bool {
+fn valid_binary(head: &[u8], name: &str) -> bool {
     if cfg!(windows) {
         return head.starts_with(b"MZ");
     }
@@ -164,12 +166,17 @@ fn valid_binary(head: &[u8]) -> bool {
                 | [0xfe, 0xed, 0xfa, 0xce]
         );
     }
-    true
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        return head.starts_with(&[0x1f, 0x8b]);
+    }
+    head.starts_with(b"ELF")
 }
 
 pub async fn download(dir: &Path, info: &ReleaseInfo) -> Result<PathBuf> {
     let filename = if cfg!(windows) {
         "wireproxy-control.update.exe"
+    } else if info.name.ends_with(".tar.gz") {
+        "wireproxy-router.update.tar.gz"
     } else {
         "wireproxy-control.update"
     };
@@ -240,9 +247,9 @@ pub async fn download(dir: &Path, info: &ReleaseInfo) -> Result<PathBuf> {
     let read = std::fs::File::open(&part)
         .and_then(|mut file| file.read(&mut head))
         .unwrap_or(0);
-    if !valid_binary(&head[..read]) {
+    if !valid_binary(&head[..read], &info.name) {
         let _ = tokio::fs::remove_file(&part).await;
-        bail!("скачанный файл не похож на бинарник для этой ОС");
+        bail!("скачанный файл не похож на обновление для этой ОС");
     }
     #[cfg(unix)]
     {
@@ -354,6 +361,24 @@ pub fn spawn_installer(state: &AppState, downloaded: &Path) -> Result<()> {
         bail!("обновлятор должен лежать в каталоге данных");
     }
     let target = std::env::current_exe()?.canonicalize()?;
+    let name = downloaded
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or("");
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        let args = vec![
+            std::ffi::OsString::from("--data-dir"),
+            data_dir.into_os_string(),
+            std::ffi::OsString::from("apply-package"),
+            std::ffi::OsString::from("--pid"),
+            std::ffi::OsString::from(std::process::id().to_string()),
+            std::ffi::OsString::from("--target"),
+            target.as_os_str().to_owned(),
+            std::ffi::OsString::from("--package"),
+            downloaded.into_os_string(),
+        ];
+        return run_detached(&target, &args);
+    }
     let args = vec![
         std::ffi::OsString::from("--data-dir"),
         data_dir.into_os_string(),
@@ -481,6 +506,37 @@ fn install_files(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn extract_router_tarball(package: &Path) -> Result<PathBuf> {
+    let work = package
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("wireproxy-router-update");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    let status = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(package)
+        .arg("-C")
+        .arg(&work)
+        .status()
+        .context("не удалось распаковать архив обновления router")?;
+    if !status.success() {
+        bail!("tar вернул ошибку при распаковке архива");
+    }
+    let binary = work.join("wireproxy-router-linux-arm64").join("wireproxy-router");
+    if !binary.is_file() {
+        bail!("в архиве router нет wireproxy-router-linux-arm64/wireproxy-router");
+    }
+    let staged = work.join("wireproxy-router.new");
+    std::fs::copy(&binary, &staged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(staged)
+}
+
 /// Вызывается новым бинарником как `apply-update`: ждёт выхода старого
 /// менеджера, заменяет его файл и запускает новую версию.
 pub fn apply_pending_update(
@@ -518,6 +574,58 @@ pub fn apply_pending_update(
                 let _ = std::fs::remove_file(target);
                 let _ = std::fs::rename(&backup, target);
                 let _ = start_target(target, data_dir, panel_port);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Применяет обновление router из скачанного .tar.gz пакета релиза.
+pub fn apply_pending_package(
+    pid: u32,
+    target: &Path,
+    data_dir: &Path,
+    package: &Path,
+) -> Result<()> {
+    if !target.is_file() {
+        bail!("целевой бинарник не найден: {}", target.display());
+    }
+    if !package.is_file() {
+        bail!("архив обновления не найден: {}", package.display());
+    }
+    wait_for_exit(pid)?;
+    let staged = extract_router_tarball(package)?;
+    if let Err(e) = install_files(&staged, target) {
+        wlog!("обновление router: {e:#}; запускаю старую версию");
+        let _ = start_target(target, data_dir, 8787);
+        return Err(e);
+    }
+    match start_target(target, data_dir, 8787) {
+        Ok(()) => {
+            if let Some(name) = target.file_name().and_then(|v| v.to_str()) {
+                let backup = target.with_file_name(format!("{name}.old"));
+                let _ = std::fs::remove_file(backup);
+            }
+            let _ = std::fs::remove_file(package);
+            let _ = std::fs::remove_dir_all(
+                package
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("wireproxy-router-update"),
+            );
+            wlog!("обновление router: новая версия запущена");
+            Ok(())
+        }
+        Err(e) => {
+            let name = target
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("wireproxy-router");
+            let backup = target.with_file_name(format!("{name}.old"));
+            if backup.is_file() {
+                let _ = std::fs::remove_file(target);
+                let _ = std::fs::rename(&backup, target);
+                let _ = start_target(target, data_dir, 8787);
             }
             Err(e)
         }

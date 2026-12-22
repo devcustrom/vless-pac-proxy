@@ -192,6 +192,7 @@ let app = Router::new()
         .route("/api/docs", get(docs))
         .route("/api/update", get(update_check))
         .route("/api/update/install", post(update_install))
+        .route("/api/update/install-router", post(update_install_router))
         .route("/api/backup", get(backup_download))
         .route("/api/backup/restore", post(backup_restore))
         .fallback(ui_fallback)
@@ -1164,6 +1165,55 @@ async fn update_install(State(st): State<Arc<AppState>>) -> Response {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 cleanup_for_update(&st);
                 tokio::time::sleep(Duration::from_millis(700)).await;
+                std::process::exit(0);
+            });
+            Json(json!({
+                "ok": true,
+                "version": info.version,
+                "restarting": true,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            crate::update::end_install();
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("{e:#}") })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn update_install_router(State(st): State<Arc<AppState>>) -> Response {
+    if !crate::router::is_active() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "router update доступен только в режиме NanoPi/router" })),
+        )
+            .into_response();
+    }
+    if !crate::update::begin_install() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "обновление уже устанавливается" })),
+        )
+            .into_response();
+    }
+    let result = async {
+        let info = crate::update::latest().await?;
+        if !info.available() {
+            anyhow::bail!("установлена последняя версия");
+        }
+        let downloaded = crate::update::download(&st.dir, &info).await?;
+        crate::update::spawn_installer(&st, &downloaded)?;
+        Ok::<crate::update::ReleaseInfo, anyhow::Error>(info)
+    }
+    .await;
+    match result {
+        Ok(info) => {
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
                 std::process::exit(0);
             });
             Json(json!({

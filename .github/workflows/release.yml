@@ -261,6 +261,30 @@ jobs:
           name: sidecar-linux-arm64
           path: tgws-proxy-linux-arm64
 
+  sidecar-linux-arm64-musl:
+    needs: preflight
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Сборка headless sidecar (musl)
+        run: |
+          docker run --rm --platform=linux/arm64             -v "$PWD":/src -w /src python:3.12-alpine3.20 sh -eu -c '
+              apk add --no-cache bash build-base gcc musl-dev libffi-dev openssl-dev python3-dev
+              python3 -m venv .build-venv
+              .build-venv/bin/python -m pip install --upgrade pip
+              .build-venv/bin/python -m pip install -r sidecar/tgws/requirements-build.txt
+              cd sidecar/tgws
+              ../.build-venv/bin/python -m PyInstaller --noconfirm --clean tgws.spec
+            '
+      - name: Упаковка
+        run: |
+          cp sidecar/tgws/dist/tgws-proxy tgws-proxy-linux-arm64-musl
+          chmod +x tgws-proxy-linux-arm64-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-linux-arm64-musl
+          path: tgws-proxy-linux-arm64-musl
+
   router-arm64:
     needs: preflight
     runs-on: ubuntu-latest
@@ -373,6 +397,7 @@ jobs:
         sidecar-macos-arm64,
         sidecar-macos-x64,
         sidecar-linux-arm64,
+        sidecar-linux-arm64-musl,
         router-arm64,
         android,
       ]
@@ -386,6 +411,7 @@ jobs:
       needs.sidecar-macos-arm64.result == 'success' &&
       needs.sidecar-macos-x64.result == 'success' &&
       needs.sidecar-linux-arm64.result == 'success' &&
+      needs.sidecar-linux-arm64-musl.result == 'success' &&
       needs.router-arm64.result == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -405,7 +431,11 @@ jobs:
               'windows-x64': ('artifacts/sidecar-windows/tgws-proxy-windows-x64.exe', 'tgws-proxy-windows-x64.exe'),
               'macos-arm64': ('artifacts/sidecar-macos-arm64/tgws-proxy-macos-arm64', 'tgws-proxy-macos-arm64'),
               'macos-x64': ('artifacts/sidecar-macos-x64/tgws-proxy-macos-x64', 'tgws-proxy-macos-x64'),
-              'linux-arm64': ('artifacts/sidecar-linux-arm64/tgws-proxy-linux-arm64', 'tgws-proxy-linux-arm64'),
+              # linux-arm64 остаётся ключом для старых клиентов (NanoPi/OpenWrt),
+              # поэтому указывает на musl-сборку. glibc публикуется отдельным ключом.
+              'linux-arm64': ('artifacts/sidecar-linux-arm64-musl/tgws-proxy-linux-arm64-musl', 'tgws-proxy-linux-arm64-musl'),
+              'linux-arm64-musl': ('artifacts/sidecar-linux-arm64-musl/tgws-proxy-linux-arm64-musl', 'tgws-proxy-linux-arm64-musl'),
+              'linux-arm64-glibc': ('artifacts/sidecar-linux-arm64/tgws-proxy-linux-arm64', 'tgws-proxy-linux-arm64'),
           }
           assets = {}
           for key, (path, asset) in names.items():
@@ -430,6 +460,7 @@ jobs:
           cp artifacts/sidecar-macos-arm64/tgws-proxy-macos-arm64 release-assets/
           cp artifacts/sidecar-macos-x64/tgws-proxy-macos-x64 release-assets/
           cp artifacts/sidecar-linux-arm64/tgws-proxy-linux-arm64 release-assets/
+          cp artifacts/sidecar-linux-arm64-musl/tgws-proxy-linux-arm64-musl release-assets/
           cp artifacts/tgws-manifest.json release-assets/
           if [ -d artifacts/router-arm64 ]; then
             cp artifacts/router-arm64/* release-assets/

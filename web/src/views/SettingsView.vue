@@ -15,7 +15,7 @@ defineProps({ s: { type: Object, required: true } })
     </div>
     <div class="space-y-4">
       <RouterSettingsCard v-if="routerMode" :s="s" />
-      <UpdateCard v-if="!routerMode" />
+      <UpdateCard />
       <BackupCard v-if="!routerMode" />
     </div>
   </div>

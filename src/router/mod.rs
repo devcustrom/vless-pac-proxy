@@ -345,11 +345,30 @@ pub async fn apply_now(st: &Arc<AppState>) {
     }
 }
 
-const TGWS_URL: &str =
-    "https://github.com/devcustrom/vless-pac-proxy/releases/latest/download/tgws-proxy-linux-arm64";
+fn tgws_bootstrap_urls() -> &'static [&'static str] {
+    // Старый ключ linux-arm64 в релизах после фикса указывает на musl.
+    // Для свежих установок на musl/OpenWrt пробуем его первым.
+    let musl = ["/lib/ld-musl-aarch64.so.1", "/lib/ld-musl-armhf.so.1", "/lib/ld-musl-x86_64.so.1"]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists())
+        || !["/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-armhf.so.3"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists());
+    if musl {
+        &[
+            "https://github.com/devcustrom/vless-pac-proxy/releases/latest/download/tgws-proxy-linux-arm64-musl",
+            "https://github.com/devcustrom/vless-pac-proxy/releases/latest/download/tgws-proxy-linux-arm64",
+        ]
+    } else {
+        &[
+            "https://github.com/devcustrom/vless-pac-proxy/releases/latest/download/tgws-proxy-linux-arm64",
+            "https://github.com/devcustrom/vless-pac-proxy/releases/latest/download/tgws-proxy-linux-arm64-musl",
+        ]
+    }
+}
 
 /// Чистая установка router ещё не имеет sidecar в корне данных: скачиваем
-/// тот же linux-arm64 бинарник, что и старый router, и запускаем супервизор.
+/// подходящий linux-arm64 бинарник (musl/glibc) и запускаем супервизор.
 async fn ensure_tgws_sidecar(data_dir: &Path) -> Result<bool> {
     let target = data_dir.join("tgws-proxy");
     if target.is_file() {
@@ -372,30 +391,54 @@ async fn ensure_tgws_sidecar(data_dir: &Path) -> Result<bool> {
         .timeout(Duration::from_secs(120))
         .user_agent(format!("wireproxy-control/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let response = client
-        .get(TGWS_URL)
-        .send()
-        .await
-        .context("загрузка tgws-proxy")?
-        .error_for_status()
-        .context("сервер вернул ошибку для tgws-proxy")?;
-    let bytes = response.bytes().await?.to_vec();
-    if bytes.len() < 4 || &bytes[..4] != b"ELF" {
-        anyhow::bail!("tgws-proxy: скачанный файл не является ELF");
+    let mut last_err: Option<anyhow::Error> = None;
+    for url in tgws_bootstrap_urls() {
+        let response = match client.get(*url).send().await {
+            Ok(r) => r,
+            Err(e) => { last_err = Some(e.into()); continue; }
+        };
+        let response = match response.error_for_status() {
+            Ok(r) => r,
+            Err(e) => { last_err = Some(e.into()); continue; }
+        };
+        let bytes = match response.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => { last_err = Some(e.into()); continue; }
+        };
+        if bytes.len() < 4 || &bytes[..4] != b"ELF" {
+            last_err = Some(anyhow::anyhow!("tgws-proxy: скачанный файл не является ELF ({url})"));
+            continue;
+        }
+        let tmp = data_dir.join("tgws-proxy.download");
+        std::fs::write(&tmp, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        #[cfg(unix)]
+        {
+            let ok = std::process::Command::new(&tmp)
+                .arg("--help")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                let _ = std::fs::remove_file(&tmp);
+                last_err = Some(anyhow::anyhow!("tgws-proxy не запускается на этой системе ({url})"));
+                continue;
+            }
+        }
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        std::fs::rename(&tmp, &target)?;
+        crate::wlog!("router: tgws-proxy скачан ({url})");
+        return Ok(true);
     }
-    let tmp = data_dir.join("tgws-proxy.download");
-    std::fs::write(&tmp, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-    }
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
-    }
-    std::fs::rename(&tmp, &target)?;
-    crate::wlog!("router: tgws-proxy скачан");
-    Ok(true)
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("не удалось скачать tgws-proxy")))
 }
 
 fn cleanup_legacy_tg_domains(st: &Arc<AppState>) -> Result<()> {
