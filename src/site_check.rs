@@ -161,33 +161,12 @@ pub async fn check_domain(st: &Arc<AppState>, domain: &str) -> CheckEntry {
     check_domain_full(st, domain).await.entry
 }
 
-/// Домен для автопроверки: сводим поддомены к registrable-домену
-/// (eTLD+1, с небольшим списком двухуровневых зон), чтобы посещение
-/// `rr3---sn-...googlevideo.com` проверяло и добавляло `googlevideo.com`,
-/// а не сотни уникальных поддоменов. Правила по родителю действуют на
-/// поддомены через suffix-matching route_plan/Xray.
+/// Домен для автопроверки: используем фактический наблюдаемый хост.
+/// Не схлопываем поддомены в apex: apex может открываться напрямую, а
+/// конкретный поддомен быть заблокирован (и наоборот). Любой домен —
+/// обычная запись с собственной контентной пробой и маршрутом.
 pub fn check_domain_for_auto(raw: &str) -> Option<String> {
-    const TWO_LEVEL: &[&str] = &[
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.ru", "net.ru",
-        "org.ru", "pp.ru", "com.br", "com.au", "net.au", "org.au", "co.jp",
-        "ne.jp", "or.jp", "com.cn", "net.cn", "org.cn", "com.tr", "com.kz",
-        "com.ua", "co.kr", "co.in", "com.tw", "com.hk", "com.sg", "com.vn",
-        "co.id", "co.th", "com.mx", "com.ar", "com.pl", "com.es", "com.my",
-        "co.za", "co.nz", "com.ph", "com.pk", "com.eg", "com.sa", "com.ae",
-        "co.il", "com.co",
-    ];
-    let domain = normalize_visited_domain(raw)?;
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() < 2 {
-        return Some(domain);
-    }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    let keep = if TWO_LEVEL.contains(&last_two.as_str()) { 3 } else { 2 };
-    if labels.len() > keep {
-        Some(labels[labels.len() - keep..].join("."))
-    } else {
-        Some(domain)
-    }
+    normalize_visited_domain(raw)
 }
 
 fn valid_candidate(domain: &str) -> bool {
@@ -457,18 +436,19 @@ mod tests {
     use super::{check_domain_for_auto, valid_candidate};
 
     #[test]
-    fn collapses_subdomains_to_registrable_domain() {
+    fn keeps_actual_host_for_auto_check() {
+        // Не схлопываем в apex: поддомен может быть заблокирован при здоровом apex.
         assert_eq!(
             check_domain_for_auto("rr1---sn-jp4gv8pxnxup-n8me.googlevideo.com").as_deref(),
-            Some("googlevideo.com")
+            Some("rr1---sn-jp4gv8pxnxup-n8me.googlevideo.com")
+        );
+        assert_eq!(
+            check_domain_for_auto("5a16a20b3dfd6f8d.ibw3l76oxijv.opentunnel.xyz").as_deref(),
+            Some("5a16a20b3dfd6f8d.ibw3l76oxijv.opentunnel.xyz")
         );
         assert_eq!(
             check_domain_for_auto("api.t-bank-app.ru").as_deref(),
-            Some("t-bank-app.ru")
-        );
-        assert_eq!(
-            check_domain_for_auto("shop.example.co.uk").as_deref(),
-            Some("example.co.uk")
+            Some("api.t-bank-app.ru")
         );
         assert_eq!(check_domain_for_auto("panel.lan"), None);
     }

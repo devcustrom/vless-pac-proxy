@@ -44,8 +44,12 @@ fn tld_re() -> &'static Regex {
 
 /// Строгий валидатор домена для пользовательского ввода (без схем, путей,
 /// портов, IP и CIDR). Возвращает нормализованное имя.
+/// Поддерживает wildcard-форму `*.example.com` (хранится как `example.com`).
 pub fn validate_hostname(raw: &str) -> Option<String> {
-    let d = raw.trim().trim_end_matches('.').to_lowercase();
+    let mut d = raw.trim().trim_end_matches('.').to_lowercase();
+    if let Some(stripped) = d.strip_prefix("*.") {
+        d = stripped.to_string();
+    }
     if d.is_empty() || d.len() > 253 {
         return None;
     }
@@ -333,6 +337,9 @@ mod tests {
             "foo.localhost.",
             "localhost",
             "xn--e1afmkfd.xn--p1ai",
+            "*.opentunnel.xyz",
+            "*.example.com",
+            "*.sub.example.co.uk",
         ] {
             assert!(validate_hostname(raw).is_some(), "должен принять {raw:?}");
         }
@@ -349,6 +356,11 @@ mod tests {
             "a..b",
             "пример.рф",
             "example.c",
+            "*.",
+            "*",
+            "**.example.com",
+            "*example.com",
+            "foo.*.example.com",
         ] {
             assert!(
                 validate_hostname(raw).is_none(),
@@ -359,8 +371,11 @@ mod tests {
             validate_hostname("  Panel.LocalHost.  ").as_deref(),
             Some("panel.localhost")
         );
+        assert_eq!(
+            validate_hostname("*.OpenTunnel.XYZ").as_deref(),
+            Some("opentunnel.xyz")
+        );
     }
-
     #[test]
     fn pruning_keeps_parents() {
         let mut set: HashSet<String> = [

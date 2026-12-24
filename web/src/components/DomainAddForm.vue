@@ -15,7 +15,7 @@ const props = defineProps({
   submit: { type: Function, required: true },
   loading: Boolean,
   disabled: Boolean,
-  placeholder: { type: String, default: 'example.com или ссылка из браузера' },
+  placeholder: { type: String, default: 'example.com, *.example.com или ссылка' },
 })
 
 const form = useForm({

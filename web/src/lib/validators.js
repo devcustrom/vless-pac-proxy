@@ -35,6 +35,7 @@ export function parseDomainInput(raw) {
     }
   }
   let domain = authority.trim().replace(/\.$/, '').toLowerCase()
+  if (domain.startsWith('*.')) domain = domain.slice(2)
   if (domain && !/^[\x00-\x7f]*$/.test(domain)) {
     try {
       domain = new URL(`https://${domain}`).hostname
