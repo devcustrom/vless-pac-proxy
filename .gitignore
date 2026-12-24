@@ -80,3 +80,6 @@ sidecar/tgws/.build-venv/
 sidecar/tgws/build/
 sidecar/tgws/dist/
 sidecar/tgws/**/__pycache__/
+
+# Harness
+.mimosa
