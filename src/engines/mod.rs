@@ -32,6 +32,7 @@ pub fn set_data_dir(dir: &Path) {
 pub enum EngineKind {
     Wireproxy,
     Xray,
+    Openvpn,
 }
 
 impl EngineKind {
@@ -51,6 +52,13 @@ impl EngineKind {
                     "xray"
                 }
             }
+            EngineKind::Openvpn => {
+                if cfg!(windows) {
+                    "openvpn.exe"
+                } else {
+                    "openvpn"
+                }
+            }
         }
     }
 
@@ -58,6 +66,7 @@ impl EngineKind {
         match self {
             EngineKind::Wireproxy => "wireproxy",
             EngineKind::Xray => "xray",
+            EngineKind::Openvpn => "openvpn",
         }
     }
 }
@@ -204,7 +213,11 @@ impl Engine {
             running_task.store(false, Ordering::SeqCst);
             pending_task.store(false, Ordering::SeqCst);
         });
-        Self { tx, running, pending }
+        Self {
+            tx,
+            running,
+            pending,
+        }
     }
 
     pub fn start(&self) {
@@ -251,13 +264,19 @@ impl Engine {
 fn build_command(kind: EngineKind) -> Command {
     match kind {
         EngineKind::Wireproxy => {
-            let mut c = Command::new(".\\wireproxy.exe");
+            let mut c = Command::new(r".\wireproxy.exe");
             c.args(["-c", "wireproxy.conf"]);
             c
         }
         EngineKind::Xray => {
-            let mut c = Command::new(".\\xray.exe");
+            let mut c = Command::new(r".\xray.exe");
             c.args(["-c", "xray-config.json"]);
+            c
+        }
+        EngineKind::Openvpn => {
+            // OpenVPN profiles are managed by OpenVpnManager (multi-instance).
+            let mut c = Command::new(r".\openvpn.exe");
+            c.arg("--version");
             c
         }
     }
@@ -276,42 +295,41 @@ fn build_command(kind: EngineKind) -> Command {
             c.args(["-c", "xray-config.json"]);
             c
         }
+        EngineKind::Openvpn => {
+            // OpenVPN profiles are managed by OpenVpnManager (multi-instance).
+            let mut c = Command::new("./openvpn");
+            c.arg("--version");
+            c
+        }
     }
 }
 
-/// Рабочий каталог движка: каталог данных (там конфиги). Если бинарник лежит
-/// только рядом с exe — копируем его в данные, чтобы `-c wireproxy.conf`
-/// и `-c xray-config.json` находились в текущей папке.
 fn work_dir(kind: EngineKind) -> Result<PathBuf> {
-    if let Some(data) = DATA_DIR.get() {
-        let local = data.join(kind.exe_name());
-        if !local.is_file() {
-            if let Some(found) = find_engine(kind) {
-                std::fs::copy(&found, &local).with_context(|| {
-                    format!(
-                        "не удалось скопировать {} в каталог данных",
-                        kind.exe_name()
-                    )
-                })?;
+    let data = DATA_DIR.get().cloned();
+    if let Some(found) = find_engine(kind) {
+        let dir = found.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        // Для движков в каталоге данных ничего копировать не нужно.
+        if data.as_ref().map(|d| dir == *d).unwrap_or(false) {
+            return Ok(dir);
+        }
+        // Если движок найден рядом с приложением, а конфига нет в данных,
+        // скопируем бинарник в каталог данных для единообразия.
+        if let Some(data_dir) = data {
+            let target = data_dir.join(kind.exe_name());
+            if !target.exists() {
+                let _ = std::fs::copy(&found, &target);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ =
-                        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755));
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
                 }
-                wlog!("{}: скопирован в каталог данных", kind.exe_name());
             }
+            return Ok(data_dir);
         }
-        if local.is_file() {
-            return Ok(data.to_path_buf());
-        }
+        return Ok(dir);
     }
-    engine_dir(kind).with_context(|| {
-        format!(
-            "{} не найден рядом с приложением (скачайте движки)",
-            kind.exe_name()
-        )
-    })
+    bail!("{} не найден в каталоге данных", kind.exe_name())
 }
 
 fn spawn_engine(kind: EngineKind) -> Result<tokio::process::Child> {

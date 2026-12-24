@@ -499,12 +499,12 @@ async function checkAll() {
       <details class="rounded-lg border bg-muted/30 px-3 py-2">
         <summary class="flex cursor-pointer flex-wrap items-center gap-2 text-sm">
           <Badge variant="outline">DIRECT</Badge>
-          <span class="font-medium">Напрямую (OpenVPN / LAN)</span>
+          <span class="font-medium">Напрямую (локальная сеть / внешний VPN-маршрут)</span>
           <span class="text-xs text-muted-foreground">{{ directDomains.length }}</span>
         </summary>
         <div class="mt-3 space-y-2">
           <p class="text-xs text-muted-foreground">
-            Всегда мимо VPN — через системные маршруты OpenVPN или локальной сети.
+            Всегда мимо VPN — через системные маршруты локальной сети или внешнего VPN-маршрута.
             Имеет приоритет над авто-маршрутом. Поддомены учитываются.
           </p>
           <div class="flex justify-end">

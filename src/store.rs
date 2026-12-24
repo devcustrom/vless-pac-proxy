@@ -12,7 +12,7 @@ use crate::routing::AutoChannel;
 use crate::state::CheckEntry;
 
 const DB_FILE: &str = "wireproxy.db";
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 pub const DOMAIN_EXTRA: &str = "extra";
 pub const DOMAIN_DIRECT: &str = "direct";
@@ -68,6 +68,19 @@ pub struct DomainState {
 pub struct DomainXrayProfileRow {
     pub domain: String,
     pub slug: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenVpnProfileRow {
+    pub slug: String,
+    pub name: String,
+    pub config: String,
+    pub enabled: bool,
+    pub resources_json: String,
+    pub dns_json: String,
+    pub tun_name: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,7 +249,20 @@ impl Store {
                     last_checked    INTEGER NOT NULL DEFAULT 0,
                     last_route      TEXT,
                     last_error      TEXT
-                 );",
+                 );
+                 CREATE TABLE IF NOT EXISTS openvpn_profiles (
+                    slug        TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    config      TEXT NOT NULL,
+                    enabled     INTEGER NOT NULL DEFAULT 0,
+                    resources_json TEXT NOT NULL DEFAULT '[]',
+                    dns_json    TEXT NOT NULL DEFAULT '[]',
+                    tun_name    TEXT,
+                    last_error  TEXT,
+                    created_at  INTEGER NOT NULL,
+                    updated_at  INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS openvpn_profiles_enabled ON openvpn_profiles(enabled);",
             )?;
             let now = chrono::Utc::now().timestamp();
             conn.execute(
@@ -791,6 +817,108 @@ impl Store {
         Ok(count.max(0) as usize)
     }
 
+    pub fn openvpn_profiles(&self) -> Result<Vec<OpenVpnProfileRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT slug, name, config, enabled, resources_json, dns_json, tun_name, last_error
+             FROM openvpn_profiles ORDER BY name COLLATE NOCASE, slug",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OpenVpnProfileRow {
+                slug: row.get(0)?,
+                name: row.get(1)?,
+                config: row.get(2)?,
+                enabled: row.get::<_, i64>(3)? != 0,
+                resources_json: row.get(4)?,
+                dns_json: row.get(5)?,
+                tun_name: row.get(6)?,
+                last_error: row.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn openvpn_profile(&self, slug: &str) -> Result<Option<OpenVpnProfileRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT slug, name, config, enabled, resources_json, dns_json, tun_name, last_error
+             FROM openvpn_profiles WHERE slug = ?1",
+        )?;
+        let mut rows = stmt.query(params![slug])?;
+        let row = rows.next()?;
+        Ok(match row {
+            Some(row) => Some(OpenVpnProfileRow {
+                slug: row.get(0)?,
+                name: row.get(1)?,
+                config: row.get(2)?,
+                enabled: row.get::<_, i64>(3)? != 0,
+                resources_json: row.get(4)?,
+                dns_json: row.get(5)?,
+                tun_name: row.get(6)?,
+                last_error: row.get(7)?,
+            }),
+            None => None,
+        })
+    }
+
+    pub fn upsert_openvpn_profile(&self, profile: &OpenVpnProfileRow) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO openvpn_profiles(slug, name, config, enabled, resources_json, dns_json, tun_name, last_error, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(slug) DO UPDATE SET
+                name = excluded.name,
+                config = excluded.config,
+                enabled = excluded.enabled,
+                resources_json = excluded.resources_json,
+                dns_json = excluded.dns_json,
+                tun_name = excluded.tun_name,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            params![
+                profile.slug,
+                profile.name,
+                profile.config,
+                profile.enabled as i64,
+                profile.resources_json,
+                profile.dns_json,
+                profile.tun_name,
+                profile.last_error,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_openvpn_profile_enabled(&self, slug: &str, enabled: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE openvpn_profiles SET enabled = ?2, updated_at = ?3 WHERE slug = ?1",
+            params![slug, enabled as i64, chrono::Utc::now().timestamp()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_openvpn_profile_error(&self, slug: &str, error: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE openvpn_profiles SET last_error = ?2, updated_at = ?3 WHERE slug = ?1",
+            params![slug, error, chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_openvpn_profile(&self, slug: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM openvpn_profiles WHERE slug = ?1",
+            params![slug],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn note_visit(&self, domain: &str) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let conn = self.conn.lock().unwrap();
@@ -1058,7 +1186,12 @@ fn write_domain_sets(conn: &Connection, sets: &DomainSets) -> Result<()> {
 }
 
 fn normalize_domain_sets(sets: &mut DomainSets) {
-    for list in [&mut sets.extra, &mut sets.direct, &mut sets.vpn_only, &mut sets.dpi] {
+    for list in [
+        &mut sets.extra,
+        &mut sets.direct,
+        &mut sets.vpn_only,
+        &mut sets.dpi,
+    ] {
         let mut seen = HashSet::new();
         let mut normalized = Vec::with_capacity(list.len());
         for item in list.iter() {

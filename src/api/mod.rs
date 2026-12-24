@@ -83,6 +83,20 @@ pub async fn start_services(state: Arc<AppState>) {
                     }
                 }
             }
+            // OpenVPN скачиваем по требованию/при включённом плагине, не блокируя старт.
+            if st.settings_snapshot().openvpn_enabled
+                && crate::engines::find_engine(EngineKind::Openvpn).is_none()
+            {
+                if let Err(e) = crate::engines::downloads::ensure(
+                    &st.dir,
+                    EngineKind::Openvpn,
+                    Some(st.clone()),
+                )
+                .await
+                {
+                    wlog!("движки: openvpn — {e:#}");
+                }
+            }
             start_enabled_engines(&st);
         });
     } else {
@@ -111,6 +125,14 @@ pub async fn start_services(state: Arc<AppState>) {
             }
         });
     }
+    if state.settings_snapshot().openvpn_enabled {
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = st.openvpn.apply_enabled(&st.store, &st.dir).await {
+                crate::wlog!("openvpn: автозапуск — {error:#}");
+            }
+        });
+    }
     if state.settings_snapshot().telegram_enabled {
         if let Err(e) = crate::telegram::supervisor::start(&state) {
             wlog!("telegram: автозапуск не удался — {e:#}");
@@ -126,13 +148,11 @@ pub async fn start_services(state: Arc<AppState>) {
         crate::simple::spawn_bootstrap(state.clone());
         spawn_health_probes(state.clone());
     }
-
-
 }
 
 /// Полный набор desktop API и встроенной Vue-панели.
 pub fn app(state: Arc<AppState>) -> Router {
-let app = Router::new()
+    let app = Router::new()
         .route("/", get(index))
         .route("/api/status", get(status))
         .route("/proxy.pac", get(pac))
@@ -149,6 +169,10 @@ let app = Router::new()
         )
         .route("/api/wg", post(wg_config))
         .route("/api/wg/configs", get(wg_configs_get).post(wg_configs_post))
+        .route(
+            "/api/openvpn/configs",
+            get(openvpn_configs_get).post(openvpn_configs_post),
+        )
         .route("/api/refresh", post(refresh_lists))
         .route("/api/system-proxy", post(system_proxy))
         .route("/api/quit", post(quit))
@@ -242,6 +266,7 @@ pub fn cleanup(state: &AppState) {
     state.xr.shutdown();
     crate::dpi_engine::stop();
     crate::telegram::supervisor::stop(state);
+    state.openvpn.stop_all();
     crate::vless::pool::cleanup_test_processes();
     crate::paths::clear_panel_port(&state.dir);
     wlog!("выход: системный прокси выключен, движки останавливаются");
@@ -254,6 +279,7 @@ pub fn cleanup_for_update(state: &AppState) {
     state.xr.shutdown();
     crate::dpi_engine::stop();
     crate::telegram::supervisor::stop(state);
+    state.openvpn.stop_all();
     crate::net::local_proxy::stop(state);
     crate::vless::pool::cleanup_test_processes();
     wlog!("обновление: движки остановлены, системный прокси оставлен");
@@ -275,6 +301,7 @@ async fn plugins_get(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "localDomains": settings.local_domains_enabled || crate::router::is_active(),
         "telegram": settings.telegram_enabled,
+        "openvpn": settings.openvpn_enabled,
         "zapret": false,
     }))
 }
@@ -471,7 +498,10 @@ async fn hwid_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> R
 
 async fn plugins_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     // Zapret-плагин удалён: переключение через /api/plugins больше не поддерживается.
-    if body.get("localDomains").is_none() && body.get("telegram").is_none() {
+    if body.get("localDomains").is_none()
+        && body.get("telegram").is_none()
+        && body.get("openvpn").is_none()
+    {
         if body.get("zapret").is_some() {
             return (
                 StatusCode::GONE,
@@ -482,6 +512,42 @@ async fn plugins_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     }
     // Telegram-плагин можно переключать отдельно, не передавая localDomains.
     if body.get("localDomains").is_none() {
+        if let Some(enabled) = body.get("openvpn").and_then(|value| value.as_bool()) {
+            if let Err(e) = st.update_settings(|settings| settings.openvpn_enabled = enabled) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            if enabled {
+                let st2 = st.clone();
+                tokio::spawn(async move {
+                    if crate::engines::find_engine(crate::engines::EngineKind::Openvpn).is_none() {
+                        if let Err(e) = crate::engines::downloads::ensure(
+                            &st2.dir,
+                            crate::engines::EngineKind::Openvpn,
+                            Some(st2.clone()),
+                        )
+                        .await
+                        {
+                            crate::wlog!("openvpn: download — {e:#}");
+                        }
+                    }
+                    if let Err(e) = st2.openvpn.apply_enabled(&st2.store, &st2.dir).await {
+                        crate::wlog!("openvpn: enable apply — {e:#}");
+                    }
+                });
+            } else {
+                st.openvpn.stop_all();
+            }
+            return Json(json!({
+                "ok": true,
+                "openvpn": enabled,
+                "profiles": st.openvpn.status(&st.store),
+            }))
+            .into_response();
+        }
         if let Some(enabled) = body.get("telegram").and_then(|value| value.as_bool()) {
             let save_result = st
                 .update_settings(|settings| {
@@ -871,6 +937,198 @@ async fn telegram_link(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
+async fn openvpn_configs_get(State(st): State<Arc<AppState>>) -> Response {
+    let profiles = st.openvpn.status(&st.store);
+    Json(json!({
+        "enabled": st.settings_snapshot().openvpn_enabled,
+        "profiles": profiles,
+    }))
+    .into_response()
+}
+
+async fn openvpn_configs_post(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let slug = body
+        .get("slug")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    match action {
+        "add" => {
+            let name = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let config = body.get("config").and_then(|v| v.as_str()).unwrap_or("");
+            if name.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "нужно имя профиля" })),
+                )
+                    .into_response();
+            }
+            let resources = body.get("resources").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            });
+            let dns = body.get("dns").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            });
+            let enabled = body
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            match crate::openvpn::configs::add(&st.store, name, config, resources, dns, enabled) {
+                Ok(new_slug) => {
+                    if st.settings_snapshot().openvpn_enabled {
+                        let st2 = st.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = st2.openvpn.apply_enabled(&st2.store, &st2.dir).await {
+                                crate::wlog!("openvpn: apply after add — {e:#}");
+                            }
+                        });
+                    }
+                    Json(json!({ "ok": true, "slug": new_slug })).into_response()
+                }
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("{e:#}") })),
+                )
+                    .into_response(),
+            }
+        }
+        "update" => {
+            let resources = body.get("resources").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            });
+            let dns = body.get("dns").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            });
+            let enabled = body.get("enabled").and_then(|v| v.as_bool());
+            let name = body.get("name").and_then(|v| v.as_str());
+            let config = body.get("config").and_then(|v| v.as_str());
+            match crate::openvpn::configs::update(
+                &st.store, &slug, name, config, resources, dns, enabled,
+            ) {
+                Ok(profile) => {
+                    if st.settings_snapshot().openvpn_enabled {
+                        let st2 = st.clone();
+                        tokio::spawn(async move {
+                            let _ = st2.openvpn.apply_enabled(&st2.store, &st2.dir).await;
+                        });
+                    } else {
+                        st.openvpn.stop(&profile.slug);
+                    }
+                    Json(json!({ "ok": true })).into_response()
+                }
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("{e:#}") })),
+                )
+                    .into_response(),
+            }
+        }
+        "remove" => {
+            st.openvpn.stop(&slug);
+            match crate::openvpn::configs::remove(&st.store, &slug) {
+                Ok(_) => Json(json!({ "ok": true })).into_response(),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("{e:#}") })),
+                )
+                    .into_response(),
+            }
+        }
+        "start" => {
+            if !st.settings_snapshot().openvpn_enabled {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "плагин OpenVPN выключен" })),
+                )
+                    .into_response();
+            }
+            let Some(row) = st.store.openvpn_profile(&slug).ok().flatten() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "профиль не найден" })),
+                )
+                    .into_response();
+            };
+            let profile = crate::openvpn::configs::row_to_profile(row);
+            if let Err(e) = crate::openvpn::configs::ensure_no_overlap(
+                &st.store,
+                &slug,
+                true,
+                &profile.resources,
+            ) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("{e:#}") })),
+                )
+                    .into_response();
+            }
+            let _ = st.store.set_openvpn_profile_enabled(&slug, true);
+            match st.openvpn.start_profile(&st.store, &st.dir, &slug).await {
+                Ok(()) => Json(json!({ "ok": true })).into_response(),
+                Err(e) => {
+                    let _ = st
+                        .store
+                        .set_openvpn_profile_error(&slug, Some(&format!("{e:#}")));
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("{e:#}") })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        "stop" => {
+            st.openvpn.stop(&slug);
+            let _ = st.store.set_openvpn_profile_enabled(&slug, false);
+            Json(json!({ "ok": true })).into_response()
+        }
+        "restart" => {
+            if !st.settings_snapshot().openvpn_enabled {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "плагин OpenVPN выключен" })),
+                )
+                    .into_response();
+            }
+            st.openvpn.stop(&slug);
+            let _ = st.store.set_openvpn_profile_enabled(&slug, true);
+            match st.openvpn.start_profile(&st.store, &st.dir, &slug).await {
+                Ok(()) => Json(json!({ "ok": true })).into_response(),
+                Err(e) => {
+                    let _ = st
+                        .store
+                        .set_openvpn_profile_error(&slug, Some(&format!("{e:#}")));
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("{e:#}") })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "action должен быть add|update|remove|start|stop|restart" })),
+        )
+            .into_response(),
+    }
+}
 async fn wg_configs_get(State(st): State<Arc<AppState>>) -> Response {
     match crate::engines::wg_configs::list(&st.store, &st.dir) {
         Ok(configs) => Json(json!({ "configs": configs })).into_response(),
@@ -1304,7 +1562,7 @@ async fn backup_restore(State(st): State<Arc<AppState>>, body: Bytes) -> Respons
 async fn engines_ensure(State(st): State<Arc<AppState>>) -> Response {
     let st = st.clone();
     tokio::spawn(async move {
-        for kind in [EngineKind::Wireproxy, EngineKind::Xray] {
+        for kind in [EngineKind::Wireproxy, EngineKind::Xray, EngineKind::Openvpn] {
             if let Err(e) = crate::engines::downloads::ensure(&st.dir, kind, Some(st.clone())).await
             {
                 wlog!("движки: {} — {e:#}", kind.label());
@@ -1684,7 +1942,13 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "plugins": {
             "localDomains": settings.local_domains_enabled || crate::router::is_active(),
             "telegram": settings.telegram_enabled,
+            "openvpn": settings.openvpn_enabled,
             "zapret": false,
+        },
+        "openvpn": {
+            "enabled": settings.openvpn_enabled,
+            "binaryReady": crate::engines::find_engine(crate::engines::EngineKind::Openvpn).is_some(),
+            "profiles": st.openvpn.status(&st.store),
         },
         "telegram": crate::telegram::status::status_json(&st),
         "channels": {
@@ -1721,23 +1985,27 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-async fn domain_state_set(
-    State(st): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Response {
+async fn domain_state_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let Some(domain) = body
         .get("domain")
         .and_then(Value::as_str)
         .and_then(crate::lists::validate_hostname)
     else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "некорректный домен" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "некорректный домен" })),
+        )
+            .into_response();
     };
     let mut state = st
         .store
         .domain_state(&domain)
         .ok()
         .flatten()
-        .unwrap_or_else(|| crate::store::DomainState { domain: domain.clone(), ..Default::default() });
+        .unwrap_or_else(|| crate::store::DomainState {
+            domain: domain.clone(),
+            ..Default::default()
+        });
     if body.get("reset").and_then(Value::as_bool).unwrap_or(false) {
         state.direct_broken = false;
         state.direct_manual = false;
@@ -1756,19 +2024,34 @@ async fn domain_state_set(
         }
         if let Some(value) = body.get("probeUrl").and_then(Value::as_str) {
             let v = value.trim();
-            state.probe_url = if v.is_empty() { None } else { Some(v.to_string()) };
+            state.probe_url = if v.is_empty() {
+                None
+            } else {
+                Some(v.to_string())
+            };
         }
         if let Some(value) = body.get("probeExpect").and_then(Value::as_str) {
             let v = value.trim();
-            state.probe_expect = if v.is_empty() { None } else { Some(v.to_string()) };
+            state.probe_expect = if v.is_empty() {
+                None
+            } else {
+                Some(v.to_string())
+            };
         }
         if let Some(value) = body.get("dpiStrategy") {
-            state.dpi_strategy = value.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            state.dpi_strategy = value
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             state.dpi_ok = None;
         }
     }
     if let Err(e) = st.store.save_domain_state(&state) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
     }
     crate::router::notify_apply();
     Json(json!({ "ok": true, "state": state })).into_response()
@@ -1805,47 +2088,69 @@ async fn extra(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Resp
         "vpn-only-remove" => {
             next.vpn_only.retain(|item| *item != domain);
         }
-        "dpi-add" | "dpi-remove" | "route-set" => {
-            match action {
-                "dpi-remove" => { next.dpi.retain(|item| *item != domain); }
-                "route-set" => {
-                    let route = body.get("route").and_then(Value::as_str).unwrap_or("auto");
-                    match route {
-                        "auto" => {
-                            next.direct.retain(|item| *item != domain);
-                            next.dpi.retain(|item| *item != domain);
-                            next.vpn_only.retain(|item| *item != domain);
-                            if !next.extra.contains(&domain) { next.extra.push(domain.clone()); }
+        "dpi-add" | "dpi-remove" | "route-set" => match action {
+            "dpi-remove" => {
+                next.dpi.retain(|item| *item != domain);
+            }
+            "route-set" => {
+                let route = body.get("route").and_then(Value::as_str).unwrap_or("auto");
+                match route {
+                    "auto" => {
+                        next.direct.retain(|item| *item != domain);
+                        next.dpi.retain(|item| *item != domain);
+                        next.vpn_only.retain(|item| *item != domain);
+                        if !next.extra.contains(&domain) {
+                            next.extra.push(domain.clone());
                         }
-                        "direct" => {
-                            next.extra.retain(|item| *item != domain);
-                            next.dpi.retain(|item| *item != domain);
-                            next.vpn_only.retain(|item| *item != domain);
-                            if !next.direct.contains(&domain) { next.direct.push(domain.clone()); }
+                    }
+                    "direct" => {
+                        next.extra.retain(|item| *item != domain);
+                        next.dpi.retain(|item| *item != domain);
+                        next.vpn_only.retain(|item| *item != domain);
+                        if !next.direct.contains(&domain) {
+                            next.direct.push(domain.clone());
                         }
-                        "dpi" => {
-                            next.direct.retain(|item| *item != domain);
-                            next.vpn_only.retain(|item| *item != domain);
-                            if !next.extra.contains(&domain) { next.extra.push(domain.clone()); }
-                            if !next.dpi.contains(&domain) { next.dpi.push(domain.clone()); }
+                    }
+                    "dpi" => {
+                        next.direct.retain(|item| *item != domain);
+                        next.vpn_only.retain(|item| *item != domain);
+                        if !next.extra.contains(&domain) {
+                            next.extra.push(domain.clone());
                         }
-                        "vpn" => {
-                            next.direct.retain(|item| *item != domain);
-                            next.dpi.retain(|item| *item != domain);
-                            if !next.extra.contains(&domain) { next.extra.push(domain.clone()); }
-                            if !next.vpn_only.contains(&domain) { next.vpn_only.push(domain.clone()); }
+                        if !next.dpi.contains(&domain) {
+                            next.dpi.push(domain.clone());
                         }
-                        _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "route должен быть auto|direct|dpi|vpn" }))).into_response(),
+                    }
+                    "vpn" => {
+                        next.direct.retain(|item| *item != domain);
+                        next.dpi.retain(|item| *item != domain);
+                        if !next.extra.contains(&domain) {
+                            next.extra.push(domain.clone());
+                        }
+                        if !next.vpn_only.contains(&domain) {
+                            next.vpn_only.push(domain.clone());
+                        }
+                    }
+                    _ => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": "route должен быть auto|direct|dpi|vpn" })),
+                        )
+                            .into_response()
                     }
                 }
-                _ => {
-                    next.direct.retain(|item| *item != domain);
-                    next.vpn_only.retain(|item| *item != domain);
-                    if !next.extra.contains(&domain) { next.extra.push(domain.clone()); }
-                    if !next.dpi.contains(&domain) { next.dpi.push(domain.clone()); }
+            }
+            _ => {
+                next.direct.retain(|item| *item != domain);
+                next.vpn_only.retain(|item| *item != domain);
+                if !next.extra.contains(&domain) {
+                    next.extra.push(domain.clone());
+                }
+                if !next.dpi.contains(&domain) {
+                    next.dpi.push(domain.clone());
                 }
             }
-        }
+        },
         "add" | "remove" | "direct-add" | "route" => {
             let (add, direct_add) = match action {
                 "add" => (true, false),

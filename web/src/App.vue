@@ -57,6 +57,7 @@ const tabs = computed(() => {
     { label: 'Маршрутизация', to: '/routing' },
   )
   items.push({ label: 'Обход DPI', to: '/dpi' })
+  if (plugins.openvpn) items.push({ label: 'OpenVPN', to: '/openvpn' })
   if (plugins.telegram) items.push({ label: 'Telegram', to: '/telegram' })
   if (routerMode || plugins.localDomains) {
     items.push({ label: 'Локальные домены', to: '/domains/local' })

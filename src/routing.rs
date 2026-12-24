@@ -173,7 +173,7 @@ impl Routing {
         false
     }
 
-    /// Домен явно добавлен в исключения (напрямую / OpenVPN / LAN).
+    /// Домен явно добавлен в исключения «Напрямую» (локальная сеть / внешний VPN-маршрут).
     pub fn is_direct_override(&self, host_raw: &str) -> bool {
         let Some(host) = normalize(host_raw) else {
             return false;

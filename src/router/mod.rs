@@ -159,11 +159,13 @@ pub fn status_json(st: &AppState) -> Value {
         &desktop.telegram_secret,
         &desktop.telegram_fake_tls,
     )
-    .unwrap_or_else(|_| format!(
-        "tg://proxy?server={}&port={port}&secret=dd{}",
-        file.settings.lan_ip.trim(),
-        desktop.telegram_secret.trim()
-    ));
+    .unwrap_or_else(|_| {
+        format!(
+            "tg://proxy?server={}&port={port}&secret=dd{}",
+            file.settings.lan_ip.trim(),
+            desktop.telegram_secret.trim()
+        )
+    });
     let direct_domains = st
         .store
         .domain_sets()
@@ -242,7 +244,12 @@ fn fingerprint(st: &AppState, ctx: &RouterContext) -> String {
         .iter()
         .map(|domain| domain.trim().to_ascii_lowercase())
         .collect();
-    let mut domain_states: Vec<_> = st.store.domain_states().unwrap_or_default().into_values().collect();
+    let mut domain_states: Vec<_> = st
+        .store
+        .domain_states()
+        .unwrap_or_default()
+        .into_values()
+        .collect();
     domain_states.sort_by(|a, b| a.domain.cmp(&b.domain));
     // В fingerprint попадают только состояния, реально влияющие на правила
     // Xray: помеченные «напрямую не открывается» и домены с DPI-override.
@@ -296,7 +303,8 @@ fn fingerprint(st: &AppState, ctx: &RouterContext) -> String {
         .iter()
         .map(|item| json!({ "domain": item.domain, "port": item.port }))
         .collect();
-    let engine_present = |name: &str| st.dir.join(name).is_file() || st.dir.join("bin").join(name).is_file();
+    let engine_present =
+        |name: &str| st.dir.join(name).is_file() || st.dir.join("bin").join(name).is_file();
     let value = json!({
         // Только настройки шлюза, без метаданных каталога стратегий
         // (checkedAt/latency/available): фоновые тесты стратегий не должны
@@ -348,12 +356,20 @@ pub async fn apply_now(st: &Arc<AppState>) {
 fn tgws_bootstrap_urls() -> &'static [&'static str] {
     // Старый ключ linux-arm64 в релизах после фикса указывает на musl.
     // Для свежих установок на musl/OpenWrt пробуем его первым.
-    let musl = ["/lib/ld-musl-aarch64.so.1", "/lib/ld-musl-armhf.so.1", "/lib/ld-musl-x86_64.so.1"]
+    let musl = [
+        "/lib/ld-musl-aarch64.so.1",
+        "/lib/ld-musl-armhf.so.1",
+        "/lib/ld-musl-x86_64.so.1",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).exists())
+        || ![
+            "/lib/ld-linux-aarch64.so.1",
+            "/lib64/ld-linux-x86-64.so.2",
+            "/lib/ld-linux-armhf.so.3",
+        ]
         .iter()
-        .any(|p| std::path::Path::new(p).exists())
-        || !["/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-armhf.so.3"]
-            .iter()
-            .any(|p| std::path::Path::new(p).exists());
+        .any(|p| std::path::Path::new(p).exists());
     if musl {
         &[
             "https://github.com/devcustrom/vless-pac-proxy/releases/latest/download/tgws-proxy-linux-arm64-musl",
@@ -395,18 +411,29 @@ async fn ensure_tgws_sidecar(data_dir: &Path) -> Result<bool> {
     for url in tgws_bootstrap_urls() {
         let response = match client.get(*url).send().await {
             Ok(r) => r,
-            Err(e) => { last_err = Some(e.into()); continue; }
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
         };
         let response = match response.error_for_status() {
             Ok(r) => r,
-            Err(e) => { last_err = Some(e.into()); continue; }
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
         };
         let bytes = match response.bytes().await {
             Ok(b) => b.to_vec(),
-            Err(e) => { last_err = Some(e.into()); continue; }
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
         };
         if bytes.len() < 4 || &bytes[..4] != b"ELF" {
-            last_err = Some(anyhow::anyhow!("tgws-proxy: скачанный файл не является ELF ({url})"));
+            last_err = Some(anyhow::anyhow!(
+                "tgws-proxy: скачанный файл не является ELF ({url})"
+            ));
             continue;
         }
         let tmp = data_dir.join("tgws-proxy.download");
@@ -427,7 +454,9 @@ async fn ensure_tgws_sidecar(data_dir: &Path) -> Result<bool> {
                 .unwrap_or(false);
             if !ok {
                 let _ = std::fs::remove_file(&tmp);
-                last_err = Some(anyhow::anyhow!("tgws-proxy не запускается на этой системе ({url})"));
+                last_err = Some(anyhow::anyhow!(
+                    "tgws-proxy не запускается на этой системе ({url})"
+                ));
                 continue;
             }
         }
@@ -731,17 +760,17 @@ pub async fn run() -> Result<()> {
     // Внутренний reverse proxy локальных доменов: nft redirect .254:80 ->
     // :18788. REDIRECT в prerouting меняет адрес назначения на LAN-адрес
     // роутера, поэтому слушаем на 0.0.0.0; наружу WAN порт не публикуется.
-    let lan_domains_listener = match tokio::net::TcpListener::bind(("0.0.0.0", lan_page::LOCAL_DOMAINS_PORT)).await
-    {
-        Ok(listener) => Some(listener),
-        Err(error) => {
-            crate::wlog!(
-                "router: LAN-домены не запущены (порт {}): {error}",
-                lan_page::LOCAL_DOMAINS_PORT
-            );
-            None
-        }
-    };
+    let lan_domains_listener =
+        match tokio::net::TcpListener::bind(("0.0.0.0", lan_page::LOCAL_DOMAINS_PORT)).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                crate::wlog!(
+                    "router: LAN-домены не запущены (порт {}): {error}",
+                    lan_page::LOCAL_DOMAINS_PORT
+                );
+                None
+            }
+        };
     let lan_domains_state = st.clone();
     let lan_domains_server = tokio::spawn(async move {
         if let Some(listener) = lan_domains_listener {
@@ -813,6 +842,7 @@ pub async fn run() -> Result<()> {
 
     shutdown_signal().await;
     crate::wlog!("router: останавливаю Wireproxy Router…");
+    st.openvpn.stop_all();
     runtime::shutdown(&ctx).await;
     crate::api::cleanup(&st);
     panel_server.abort();

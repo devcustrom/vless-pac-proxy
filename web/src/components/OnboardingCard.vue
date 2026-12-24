@@ -74,7 +74,7 @@ async function trustCerts() {
 
       <p class="text-sm text-muted-foreground">
         <template v-if="!s.enginesReady">
-          Скачайте движки wireproxy и xray — без них каналы не запустятся.
+          Скачайте движки wireproxy, xray (и OpenVPN для ресурсо-вых профилей) — без них каналы не запустятся.
         </template>
         <template v-else-if="!configured">
           Откройте вкладку «Каналы» и добавьте WireGuard или VLESS-конфиг.

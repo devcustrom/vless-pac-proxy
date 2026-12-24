@@ -52,6 +52,9 @@ pub struct Settings {
     pub telegram_verbose: bool,
     #[serde(rename = "telegramAutoUpdate", default = "default_true")]
     pub telegram_auto_update: bool,
+    /// Управляемые OpenVPN-профили ресурсов (внутренние сети/хосты организаций).
+    #[serde(rename = "openvpnEnabled", default)]
+    pub openvpn_enabled: bool,
     /// Глобальный выключатель DPI-обхода на desktop (ciadpi-адаптер).
     #[serde(rename = "dpiEnabled", default)]
     pub dpi_enabled: bool,
@@ -66,8 +69,9 @@ pub struct Settings {
     /// но открываются через VPN.
     #[serde(rename = "autoAddUnavailable", default = "default_true")]
     pub auto_add_unavailable: bool,
-    /// Домены вне VPN-списков, резолвящиеся в частные адреса OpenVPN/LAN,
-    /// направлять напрямую. По умолчанию выключено: это ослабляет SSRF-защиту.
+    /// Домены вне VPN-списков, резолвящиеся в частные/LAN-адреса (в т.ч. уже
+    /// маршрутизированные внешним VPN/OpenVPN), направлять напрямую.
+    /// По умолчанию выключено: это ослабляет SSRF-защиту.
     #[serde(rename = "autoDirectPrivate", default)]
     pub auto_direct_private: bool,
     /// Системный прокси был включён пользователем; после перезапуска
@@ -131,6 +135,7 @@ impl Default for Settings {
             telegram_h2: false,
             telegram_verbose: false,
             telegram_auto_update: true,
+            openvpn_enabled: false,
             dpi_enabled: false,
             dpi_strategy: default_dpi_strategy(),
             direct_first: true,
@@ -253,6 +258,7 @@ mod tests {
             telegram_auto_update: true,
             dpi_enabled: false,
             dpi_strategy: default_dpi_strategy(),
+            openvpn_enabled: false,
             direct_first: true,
             auto_check_sites: true,
             auto_add_unavailable: true,

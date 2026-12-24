@@ -104,6 +104,7 @@ pub struct AppState {
     /// overwrite a newer active link with an older snapshot.
     pub pool_save: Mutex<()>,
     pub store: crate::store::Store,
+    pub openvpn: crate::openvpn::OpenVpnManager,
     pub http_clients: Mutex<HashMap<String, reqwest::Client>>,
 }
 
@@ -173,6 +174,7 @@ impl AppState {
             pool: Mutex::new(Pool::default()),
             pool_save: Mutex::new(()),
             store,
+            openvpn: crate::openvpn::OpenVpnManager::new(),
             http_clients: Mutex::new(HashMap::new()),
         });
         crate::vless::pool::load_pool_state(&st);

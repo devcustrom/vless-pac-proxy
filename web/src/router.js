@@ -51,6 +51,12 @@ const routes = [
   // Старая ссылка: маршрутизация больше не относится к плагину локальных доменов.
   { path: '/domains/routing', redirect: '/routing' },
   {
+    path: '/openvpn',
+    name: 'openvpn',
+    component: () => import('./views/OpenVpnView.vue'),
+    meta: { title: 'OpenVPN', plugin: 'openvpn' },
+  },
+  {
     path: '/settings',
     name: 'settings',
     component: () => import('./views/SettingsView.vue'),

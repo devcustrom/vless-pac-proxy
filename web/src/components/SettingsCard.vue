@@ -14,6 +14,7 @@ const routerMode = !!window.__WPC_ROUTER__
 const setupOpen = ref(false)
 const localDomains = computed(() => !!props.s.plugins?.localDomains)
 const telegram = computed(() => !!props.s.plugins?.telegram)
+const openvpn = computed(() => !!props.s.plugins?.openvpn)
 const autostart = computed(() => !!props.s.autostart)
 const autostartAction = useActionMutation(
   (enabled) => api('/api/autostart', { enabled }),
@@ -41,8 +42,13 @@ const telegramAction = useActionMutation(
   (enabled) => api('/api/plugins', { telegram: enabled }),
   [['status']],
 )
+const openvpnAction = useActionMutation(
+  (enabled) => api('/api/plugins', { openvpn: enabled }),
+  [['status'], ['openvpn-configs']],
+)
 const disableLoading = computed(() => disableAction.isLoading.value)
 const telegramLoading = computed(() => telegramAction.isLoading.value)
+const openvpnLoading = computed(() => openvpnAction.isLoading.value)
 
 const core = computed(() => [
   {
@@ -84,6 +90,15 @@ async function toggleTelegram(value) {
     } else {
       notify(value ? 'Telegram-прокси включён' : 'Telegram-прокси выключен')
     }
+  } catch {
+    /* тост показан */
+  }
+}
+
+async function toggleOpenvpn(value) {
+  try {
+    await openvpnAction.mutateAsync(value)
+    notify(value ? 'OpenVPN-плагин включён' : 'OpenVPN-плагин выключен')
   } catch {
     /* тост показан */
   }

@@ -16,13 +16,16 @@ use crate::wlog;
 
 const WIREPROXY_VERSION: &str = "v1.1.3";
 const XRAY_VERSION: &str = "v26.11.9";
+const OPENVPN_VERSION: &str = "2.7.10-I001";
 const WIREPROXY_BASE: &str = "https://github.com/pufferffish/wireproxy/releases/download";
 const XRAY_BASE: &str = "https://github.com/XTLS/Xray-core/releases/download";
+const OPENVPN_BASE: &str = "https://build.openvpn.net/downloads/releases";
 
 #[derive(Clone, Copy)]
 enum Archive {
     TarGz,
     Zip,
+    Msi,
 }
 
 #[derive(Clone)]
@@ -101,10 +104,31 @@ fn asset(kind: EngineKind) -> Result<Asset> {
             "xray",
             &["geoip.dat", "geosite.dat", "LICENSE"],
         )),
-        _ => bail!(
-            "нет сборки {} для {os}/{arch}",
-            kind.label()
-        ),
+        (EngineKind::Openvpn, "windows", "x86_64") => Ok(build(
+            format!("{OPENVPN_BASE}/OpenVPN-{OPENVPN_VERSION}-amd64.msi"),
+            "77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3",
+            Archive::Msi,
+            "openvpn.exe",
+            &[
+                "libcrypto-3-x64.dll",
+                "libssl-3-x64.dll",
+                "libpkcs11-helper-1.dll",
+                "vcruntime140.dll",
+            ],
+        )),
+        (EngineKind::Openvpn, "windows", "aarch64") => Ok(build(
+            format!("{OPENVPN_BASE}/OpenVPN-{OPENVPN_VERSION}-arm64.msi"),
+            "07c8aa83d9c0d682b23ec4e5b3e3aa1ca71759b17eef54ea786b21ba95131926",
+            Archive::Msi,
+            "openvpn.exe",
+            &[
+                "libcrypto-3-arm64.dll",
+                "libssl-3-arm64.dll",
+                "libpkcs11-helper-1.dll",
+                "vcruntime140.dll",
+            ],
+        )),
+        _ => bail!("нет сборки {} для {os}/{arch}", kind.label()),
     }
 }
 
@@ -211,6 +235,9 @@ fn unpack(archive: &Path, dir: &Path, asset: &Asset) -> Result<()> {
                 }
             }
         }
+        Archive::Msi => {
+            extract_msi(archive, dir, &wanted)?;
+        }
     }
     let exe = dir.join(asset.exe);
     if !exe.is_file() {
@@ -223,6 +250,70 @@ fn unpack(archive: &Path, dir: &Path, asset: &Asset) -> Result<()> {
     }
     wlog!("движок {}: распакован", asset.exe);
     Ok(())
+}
+
+#[cfg(windows)]
+fn extract_msi(archive: &Path, dir: &Path, wanted: &[&str]) -> Result<()> {
+    let extract_dir = dir.join(".openvpn-msi-extract");
+    if extract_dir.exists() {
+        let _ = std::fs::remove_dir_all(&extract_dir);
+    }
+    std::fs::create_dir_all(&extract_dir)?;
+    let status = std::process::Command::new("msiexec")
+        .arg("/a")
+        .arg(archive)
+        .arg("/qn")
+        .arg(format!("TARGETDIR={}", extract_dir.display()))
+        .status()
+        .context("не удалось запустить msiexec для извлечения OpenVPN")?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&extract_dir);
+        bail!("msiexec не смог извлечь OpenVPN (код {status})");
+    }
+    let mut copied = 0usize;
+    for name in wanted {
+        if let Some(found) = find_file_recursive(&extract_dir, name) {
+            let target = dir.join(name);
+            let _ = std::fs::remove_file(&target);
+            std::fs::copy(&found, &target)
+                .with_context(|| format!("не удалось скопировать {} из MSI", name))?;
+            copied += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    if copied == 0 {
+        bail!("в MSI OpenVPN не найдены нужные файлы");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn extract_msi(_archive: &Path, _dir: &Path, _wanted: &[&str]) -> Result<()> {
+    bail!("автоматическая установка OpenVPN из MSI поддерживается только на Windows")
+}
+
+fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn write_member(target: &Path, reader: &mut impl std::io::Read) -> Result<()> {

@@ -61,3 +61,11 @@ export function useActionMutation(action, keys = [['status']]) {
     onError: (error) => notify(error.message, 'error'),
   })
 }
+
+
+export function useOpenVpnConfigsQuery() {
+  return useQuery({
+    key: ['openvpn-configs'],
+    query: () => getJson('/api/openvpn/configs'),
+  })
+}
