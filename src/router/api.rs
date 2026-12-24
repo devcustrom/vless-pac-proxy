@@ -229,7 +229,8 @@ async fn config_post(
                 for item in items {
                     if let Some(text) = item.as_str() {
                         for part in text.split('\n') {
-                            let d = part.trim().trim_start_matches("domain:").to_lowercase();
+                            let raw = part.trim().trim_start_matches("domain:").to_lowercase();
+                            let d = raw.strip_prefix("*.").unwrap_or(&raw).to_string();
                             if !d.is_empty() && !d.starts_with('#') && !domains.contains(&d) {
                                 domains.push(d);
                             }
@@ -239,7 +240,8 @@ async fn config_post(
             }
             Value::String(text) => {
                 for part in text.split(['\n', ',', ';', ' ']) {
-                    let d = part.trim().trim_start_matches("domain:").to_lowercase();
+                    let raw = part.trim().trim_start_matches("domain:").to_lowercase();
+                    let d = raw.strip_prefix("*.").unwrap_or(&raw).to_string();
                     if !d.is_empty() && !d.starts_with('#') && !domains.contains(&d) {
                         domains.push(d);
                     }
