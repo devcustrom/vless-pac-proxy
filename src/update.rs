@@ -360,7 +360,17 @@ pub fn spawn_installer(state: &AppState, downloaded: &Path) -> Result<()> {
     if downloaded.parent() != Some(data_dir.as_path()) {
         bail!("обновлятор должен лежать в каталоге данных");
     }
-    let target = std::env::current_exe()?.canonicalize()?;
+    let target = {
+        let exe = std::env::current_exe().context("не удалось определить путь к бинарнику")?;
+        exe.canonicalize().unwrap_or_else(|_| {
+            PathBuf::from(
+                exe.to_string_lossy()
+                    .strip_suffix(" (deleted)")
+                    .unwrap_or(&exe.to_string_lossy())
+                    .to_string(),
+            )
+        })
+    };
     let name = downloaded
         .file_name()
         .and_then(|v| v.to_str())
@@ -549,7 +559,17 @@ pub fn apply_pending_update(
         bail!("целевой бинарник не найден: {}", target.display());
     }
     wait_for_exit(pid)?;
-    let source = std::env::current_exe()?.canonicalize()?;
+    let source = {
+        let exe = std::env::current_exe().context("не удалось определить путь к бинарнику")?;
+        exe.canonicalize().unwrap_or_else(|_| {
+            PathBuf::from(
+                exe.to_string_lossy()
+                    .strip_suffix(" (deleted)")
+                    .unwrap_or(&exe.to_string_lossy())
+                    .to_string(),
+            )
+        })
+    };
     if let Err(e) = install_files(&source, target) {
         wlog!("обновление: {e:#}; запускаю старую версию");
         let _ = start_target(target, data_dir, panel_port);
