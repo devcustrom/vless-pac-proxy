@@ -231,6 +231,44 @@ async fn run_cycle(st: &Arc<AppState>) {
             break;
         }
     }
+
+    // Домены, которым нужен быстрый повторный подбор DPI/маршрута:
+    // direct_broken, но DPI не подтверждён (или был сброшен деградацией).
+    if candidates.len() < 4 {
+        let states = st.store.domain_states().unwrap_or_default();
+        let mut degraded: Vec<(String, i64)> = states
+            .into_iter()
+            .filter_map(|(domain, state)| {
+                let domain = check_domain_for_auto(&domain)?;
+                if seen.contains(&domain) || crate::route_auto::is_direct_domain(st, &domain) {
+                    return None;
+                }
+                if !state.direct_broken {
+                    return None;
+                }
+                let age = now.saturating_sub(state.last_checked);
+                let cooldown = match state.dpi_ok {
+                    Some(false) => 45,  // деградация: перепробовать быстро
+                    Some(true) => 600,  // DPI работал, но периодически подтверждаем
+                    None => 120,        // DPI ещё не подтверждён
+                };
+                if age < cooldown {
+                    return None;
+                }
+                Some((domain, state.last_checked))
+            })
+            .collect();
+        degraded.sort_by_key(|(_, checked_at)| *checked_at);
+        for (domain, _) in degraded {
+            if seen.insert(domain.clone()) {
+                candidates.push(domain);
+                if candidates.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+
     for domain in candidates {
         if let Err(e) = st.store.mark_checked(&domain, now) {
             wlog!("автопроверка: {e:#}");

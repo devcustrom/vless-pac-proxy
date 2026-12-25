@@ -81,6 +81,44 @@ async fn auto_private_direct(state: &AppState, host: &str) -> bool {
         .unwrap_or(false)
 }
 
+
+fn dpi_fail_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u8, i64)>> {
+    static MAP: OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u8, i64)>>> = OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn note_dpi_connect_failure(state: &Arc<AppState>, host: &str, err: &str) {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut map = dpi_fail_map().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(host.clone()).or_insert((0, now));
+    if now.saturating_sub(entry.1) > 120 {
+        *entry = (0, now);
+    }
+    entry.0 = entry.0.saturating_add(1);
+    let count = entry.0;
+    drop(map);
+    if count >= 2 {
+        crate::route_auto::mark_dpi_degraded(state, &host, &format!("dpi connect failed: {err}"));
+        if let Ok(mut map) = dpi_fail_map().lock() {
+            map.remove(&host);
+        }
+    }
+}
+
+fn clear_dpi_connect_failure(host: &str) {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = dpi_fail_map().lock() {
+        map.remove(&host);
+    }
+}
+
 fn is_local_domain(state: &AppState, host: &str) -> bool {
     let enabled = state
         .settings
@@ -366,7 +404,16 @@ async fn tunnel(
     } else {
         match route {
             RouteTarget::Channel(ch) => connect_proxy_tunnel(ch, target).await?,
-            RouteTarget::Dpi(dpi_port) => connect_socks_tunnel(dpi_port, &host, port).await?,
+            RouteTarget::Dpi(dpi_port) => match connect_socks_tunnel(dpi_port, &host, port).await {
+                Ok(s) => {
+                    clear_dpi_connect_failure(&host);
+                    s
+                }
+                Err(e) => {
+                    note_dpi_connect_failure(&state, &host, &format!("{e:#}"));
+                    return Err(e);
+                }
+            },
             RouteTarget::Direct => direct_connect(&host, port, allow_private).await?,
         }
     };
@@ -480,7 +527,16 @@ async fn forward_http(
                     .await
                     .with_context(|| format!("upstream-прокси недоступен ({proxy_port})"))?
             }
-            RouteTarget::Dpi(dpi_port) => connect_socks_tunnel(dpi_port, &host, port).await?,
+            RouteTarget::Dpi(dpi_port) => match connect_socks_tunnel(dpi_port, &host, port).await {
+                Ok(s) => {
+                    clear_dpi_connect_failure(&host);
+                    s
+                }
+                Err(e) => {
+                    note_dpi_connect_failure(&state, &host, &format!("{e:#}"));
+                    return Err(e);
+                }
+            },
             RouteTarget::Direct => direct_connect(&host, port, allow_private).await?,
         }
     };

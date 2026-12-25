@@ -146,26 +146,28 @@ pub fn resolve_route(
             }
         }
         RouteOverride::Auto => {
+            let dpi_proven = state.and_then(|s| s.dpi_ok) == Some(true);
             if !direct_broken {
                 (RouteMethod::Direct, "напрямую доступно".into())
-            } else if availability.dpi && !dpi_failed {
-                (RouteMethod::Dpi, "напрямую не открывается → DPI".into())
+            } else if availability.dpi && dpi_proven {
+                (RouteMethod::Dpi, "напрямую не открывается → DPI (проверено)".into())
             } else if availability.vpn {
                 (
                     RouteMethod::Vpn,
-                    if availability.dpi {
-                        "DPI не помог → VPN".into()
+                    if dpi_failed {
+                        "DPI не сработал → VPN".into()
+                    } else if availability.dpi {
+                        "DPI не подтверждён → VPN".into()
                     } else {
                         "DPI выключен → VPN".into()
                     },
                 )
-            } else if availability.dpi {
+            } else if availability.dpi && !dpi_failed {
                 (RouteMethod::Dpi, "нет VPN → DPI".into())
+            } else if availability.dpi {
+                (RouteMethod::Dpi, "нет VPN → DPI (последняя попытка)".into())
             } else {
-                (
-                    RouteMethod::Direct,
-                    "DPI/VPN выключены → напрямую".into(),
-                )
+                (RouteMethod::Direct, "DPI/VPN выключены → напрямую".into())
             }
         }
     };
@@ -210,7 +212,13 @@ mod tests {
                 ..DomainState::default()
             },
         );
+        // DPI не подтверждён, но VPN есть — выбираем стабильный VPN.
         let r = resolve_route("www.youtube.com", &s, &states, both);
+        assert_eq!(r.method, RouteMethod::Vpn);
+
+        // DPI доказан проверкой — можно использовать DPI.
+        states.get_mut("youtube.com").unwrap().dpi_ok = Some(true);
+        let r = resolve_route("youtube.com", &s, &states, both);
         assert_eq!(r.method, RouteMethod::Dpi);
 
         states.get_mut("youtube.com").unwrap().dpi_ok = Some(false);

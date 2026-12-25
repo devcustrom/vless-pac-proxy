@@ -671,6 +671,36 @@ impl Drop for CheckingGuard {
 }
 
 /// Проверяет домен и обновляет сохранённое состояние/решение.
+/// Помечает DPI-маршрут домена как деградировавший и будит быструю перепроверку.
+pub fn mark_dpi_degraded(st: &Arc<AppState>, domain: &str, reason: &str) {
+    let Some(domain) = crate::lists::validate_hostname(domain) else {
+        return;
+    };
+    let mut state = st
+        .store
+        .domain_state(&domain)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::store::DomainState {
+            domain: domain.clone(),
+            ..Default::default()
+        });
+    if !state.direct_broken {
+        return;
+    }
+    state.dpi_ok = Some(false);
+    state.dpi_strategy = None;
+    state.last_error = Some(reason.to_string());
+    state.last_checked = 0;
+    if let Err(e) = st.store.save_domain_state(&state) {
+        crate::wlog!("dpi degrade: не удалось сохранить {domain} — {e:#}");
+        return;
+    }
+    crate::site_check::notify_visited();
+    crate::router::notify_apply();
+    crate::wlog!("dpi degrade: {domain} -> перепроверка ({reason})");
+}
+
 pub async fn check_and_store(st: &Arc<AppState>, domain: &str) -> Option<RouteDecision> {
     let domain = crate::lists::validate_hostname(domain)?;
     {

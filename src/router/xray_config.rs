@@ -182,6 +182,17 @@ fn pick_strategy(
 /// Собирает доменные правила Xray из route_plan. Домены с auto и доступным
 /// direct не получают правила (дефолт Xray — direct). DPI-домены группируются
 /// по выбранной/сохранённой стратегии.
+fn covered_by_parent(domain: &str, emitted: &std::collections::HashSet<String>) -> bool {
+    let mut current = domain.to_string();
+    while let Some(index) = current.find('.') {
+        current = current[index + 1..].to_string();
+        if emitted.contains(&current) {
+            return true;
+        }
+    }
+    false
+}
+
 fn build_domain_rules(
     sets: &DomainSets,
     states: &HashMap<String, DomainState>,
@@ -205,10 +216,24 @@ fn build_domain_rules(
             all.insert(value);
         }
     }
+    // Родители раньше детей: если родитель уже даёт тот же маршрут,
+    // дочернее правило не нужно (xray domain: матчится по суффиксу) и не
+    // будет конфликтовать с другими дочерними правилами.
+    let mut ordered: Vec<String> = all.into_iter().collect();
+    ordered.sort_by(|a, b| {
+        let la = a.matches('.').count();
+        let lb = b.matches('.').count();
+        la.cmp(&lb).then_with(|| a.cmp(b))
+    });
+
     let mut direct_rules = Vec::new();
     let mut dpi_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut vpn_rules = Vec::new();
-    for domain in all {
+    let mut emitted_direct: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut emitted_vpn: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut emitted_dpi: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for domain in ordered {
         let resolved = resolve_route(&domain, sets, states, availability);
         let explicit = resolved.override_mode != RouteOverride::Auto;
         if !explicit && !resolved.direct_broken {
@@ -216,27 +241,41 @@ fn build_domain_rules(
         }
         match resolved.method {
             RouteMethod::Direct => {
+                if covered_by_parent(&domain, &emitted_direct) {
+                    continue;
+                }
                 // Явный direct-override и direct-fallback после broken
                 // фиксируем, чтобы desktop-пины не увели трафик в VPN.
                 if let Some(rule) = normalize_rule(&domain) {
+                    emitted_direct.insert(domain.clone());
                     direct_rules.push(rule);
                 }
             }
             RouteMethod::Dpi => {
                 if availability.dpi && !dpi_ports.is_empty() {
+                    let strategy = pick_strategy(
+                        resolved.dpi_strategy.as_deref(),
+                        dpi_ports,
+                        global_strategy,
+                    );
+                    let bucket = format!("{strategy}\n{domain}");
+                    let _ = bucket;
+                    if covered_by_parent(&domain, &emitted_dpi) {
+                        continue;
+                    }
                     if let Some(rule) = normalize_rule(&domain) {
-                        let strategy = pick_strategy(
-                            resolved.dpi_strategy.as_deref(),
-                            dpi_ports,
-                            global_strategy,
-                        );
+                        emitted_dpi.insert(domain.clone());
                         dpi_groups.entry(strategy).or_default().push(rule);
                     }
                 }
             }
             RouteMethod::Vpn => {
                 if availability.vpn && vpn_tag.is_some() {
+                    if covered_by_parent(&domain, &emitted_vpn) {
+                        continue;
+                    }
                     if let Some(rule) = normalize_rule(&domain) {
+                        emitted_vpn.insert(domain.clone());
                         vpn_rules.push(rule);
                     }
                 }
@@ -561,8 +600,11 @@ mod tests {
         assert!(!direct.iter().any(|r| r == "domain:broken.test"));
         let dpi_rules: Vec<&String> = dpi.values().flatten().collect();
         assert!(dpi_rules.iter().any(|r| *r == "domain:dpi.test"));
-        assert!(dpi_rules.iter().any(|r| *r == "domain:broken.test"));
+        // Авто-домен со сломанным direct, но без подтверждённого DPI при наличии VPN
+        // уходит в VPN (стабильный fallback), а не в неподтверждённый DPI.
+        assert!(!dpi_rules.iter().any(|r| *r == "domain:broken.test"));
         assert!(vpn.iter().any(|r| r == "domain:vpn.test"));
+        assert!(vpn.iter().any(|r| r == "domain:broken.test"));
         let joined = format!("{direct:?}{dpi:?}{vpn:?}").to_lowercase();
         assert!(!joined.contains("youtube"));
     }
