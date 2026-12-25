@@ -1,11 +1,6 @@
 name: Android
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "mobile/**"
-      - ".github/workflows/android.yml"
   pull_request:
     paths:
       - "mobile/**"
