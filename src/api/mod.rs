@@ -97,9 +97,45 @@ pub async fn start_services(state: Arc<AppState>) {
                     wlog!("движки: openvpn — {e:#}");
                 }
             }
+            // Если бинарник OpenVPN уже есть, включаем плагин автоматически.
+            if !st.settings_snapshot().openvpn_enabled
+                && crate::engines::find_engine(EngineKind::Openvpn).is_some()
+            {
+                if let Err(e) = st.update_settings(|settings| settings.openvpn_enabled = true) {
+                    wlog!("openvpn: автовключение — {e:#}");
+                } else {
+                    wlog!("openvpn: бинарник найден, плагин включён автоматически");
+                }
+            }
+            if st.settings_snapshot().openvpn_enabled {
+                let st2 = st.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = st2.openvpn.apply_enabled(&st2.store, &st2.dir).await {
+                        crate::wlog!("openvpn: автозапуск — {error:#}");
+                    }
+                });
+            }
             start_enabled_engines(&st);
         });
     } else {
+        // Если бинарник OpenVPN уже есть, включаем плагин автоматически.
+        if !state.settings_snapshot().openvpn_enabled
+            && crate::engines::find_engine(EngineKind::Openvpn).is_some()
+        {
+            if let Err(e) = state.update_settings(|settings| settings.openvpn_enabled = true) {
+                wlog!("openvpn: автовключение — {e:#}");
+            } else {
+                wlog!("openvpn: бинарник найден, плагин включён автоматически");
+            }
+        }
+        if state.settings_snapshot().openvpn_enabled {
+            let st2 = state.clone();
+            tokio::spawn(async move {
+                if let Err(error) = st2.openvpn.apply_enabled(&st2.store, &st2.dir).await {
+                    crate::wlog!("openvpn: автозапуск — {error:#}");
+                }
+            });
+        }
         start_enabled_engines(&state);
     }
     {
@@ -1942,7 +1978,8 @@ async fn status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "plugins": {
             "localDomains": settings.local_domains_enabled || crate::router::is_active(),
             "telegram": settings.telegram_enabled,
-            "openvpn": settings.openvpn_enabled,
+            "openvpn": settings.openvpn_enabled
+                || crate::engines::find_engine(crate::engines::EngineKind::Openvpn).is_some(),
             "zapret": false,
         },
         "openvpn": {

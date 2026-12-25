@@ -207,6 +207,20 @@ async function toggleAutoAdd(value) {
         />
       </div>
 
+      <div class="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-3">
+        <div class="min-w-0">
+          <span class="text-sm font-medium">OpenVPN</span>
+          <p class="mt-1 text-xs text-muted-foreground">
+            Поддержка OpenVPN-профилей. При наличии установленного OpenVPN плагин включается автоматически.
+          </p>
+        </div>
+        <Switch
+          :model-value="openvpn"
+          :disabled="openvpnLoading"
+          @update:model-value="toggleOpenvpn"
+        />
+      </div>
+
       <details class="rounded-lg border px-3 py-2">
         <summary class="cursor-pointer text-xs font-medium text-muted-foreground">
           Что входит в ядро
