@@ -171,11 +171,20 @@ pub async fn fetch_probe(
                 },
             }
         }
-        Err(error) => FetchOutcome {
-            code: "000".into(),
-            ms: started.elapsed().as_millis() as u64,
-            ok: false,
-            error: Some(format!("запрос пробы: {error}")),
+        Err(error) => {
+            // Redirect loop/limit usually means server is reachable but requires
+            // browser cookies/JS (anti-bot). Treat as reachable, not as DPI block.
+            let redirect_loop = error.is_redirect();
+            FetchOutcome {
+                code: if redirect_loop { "3xx".into() } else { "000".into() },
+                ms: started.elapsed().as_millis() as u64,
+                ok: redirect_loop,
+                error: if redirect_loop {
+                    Some(format!("redirect loop (server reachable): {error}"))
+                } else {
+                    Some(format!("probe error: {error}"))
+                },
+            }
         },
     }
 }
