@@ -54,12 +54,15 @@ impl ProbeResult {
     }
 
     /// 000/403/451, 5xx и провал контентной пробы не считаем рабочим путём.
+    /// 000/5xx и явные ошибки контента не считаем рабочим путем.
+    /// 403/451 сами по себе считаем достижимостью сервера (не DPI-блоком):
+    /// корень CDN/ресурсного домена часто отдаёт 403, а реальный контент доступен.
     pub fn usable(&self) -> bool {
         if !self.content_ok || self.code == "000" {
             return false;
         }
         match self.code.parse::<u16>() {
-            Ok(code) => code < 500 && code != 403 && code != 451,
+            Ok(code) => (200..500).contains(&code),
             Err(_) => false,
         }
     }
@@ -929,14 +932,15 @@ mod tests {
     }
 
     #[test]
-    fn ignores_blocked_and_server_errors() {
+    fn ignores_server_errors_but_treats_http_403_as_reachable() {
         let probes = set(
             probe("403", 30),
             Some(probe("500", 40)),
             Some(probe("200", 90)),
         );
         let choice = choose(None, &probes).unwrap();
-        assert_eq!(choice.channel, AutoChannel::Vless);
+        // 403 is an HTTP response (server reachable), 500 is not usable.
+        assert_eq!(choice.channel, AutoChannel::Direct);
     }
 
     #[test]
